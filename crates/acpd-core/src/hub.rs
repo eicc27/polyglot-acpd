@@ -386,7 +386,11 @@ pub struct NodeInventory {
 
 /// Normalized transcript entry aligned 1:1 with `TranscriptEntry` in `polyglot-client`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum TranscriptEntry {
     UserPrompt {
         id: String,
@@ -599,7 +603,11 @@ pub enum ApprovalKind {
 
 /// Decision outcome for single-winner approval arbitration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ApprovalOutcome {
     PermissionSelected {
         option_id: String,

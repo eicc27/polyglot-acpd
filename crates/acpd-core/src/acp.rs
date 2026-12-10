@@ -228,7 +228,11 @@ pub enum ToolCallStatus {
 
 /// Content block used in prompts and streamed chunks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ContentBlock {
     Text {
         text: String,
@@ -271,7 +275,11 @@ pub struct EmbeddedResource {
 
 /// Typed content item attached to a tool call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ToolCallContent {
     Content {
         content: ContentBlock,
@@ -311,11 +319,23 @@ pub enum StopReason {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
-    #[serde(alias = "input_tokens", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        alias = "input_tokens",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub input_tokens: Option<u64>,
-    #[serde(alias = "output_tokens", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        alias = "output_tokens",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub output_tokens: Option<u64>,
-    #[serde(alias = "cached_read_tokens", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        alias = "cached_read_tokens",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cached_read_tokens: Option<u64>,
     #[serde(
         alias = "cached_write_tokens",
@@ -333,7 +353,11 @@ pub struct TokenUsage {
         skip_serializing_if = "Option::is_none"
     )]
     pub thought_tokens: Option<u64>,
-    #[serde(alias = "total_tokens", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        alias = "total_tokens",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub total_tokens: Option<u64>,
 }
 
@@ -557,7 +581,10 @@ mod tests {
             })
             .collect();
         assert_eq!(notifications.len(), 12);
-        assert_eq!(notifications[0].update_kind(), Some("available_commands_update"));
+        assert_eq!(
+            notifications[0].update_kind(),
+            Some("available_commands_update")
+        );
         assert_eq!(notifications[11].update_kind(), Some("future_agent_update"));
     }
 
@@ -573,7 +600,10 @@ mod tests {
 
         assert_eq!(frames.len(), 10);
         assert_eq!(frames[0].method.as_deref(), Some("_x.ai/session/update"));
-        assert_eq!(frames[5].method.as_deref(), Some("_x.ai/session_notification"));
+        assert_eq!(
+            frames[5].method.as_deref(),
+            Some("_x.ai/session_notification")
+        );
         assert!(frames[9].is_request());
         assert_eq!(frames[9].method.as_deref(), Some("_x.ai/ask_user_question"));
 

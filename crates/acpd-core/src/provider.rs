@@ -159,7 +159,10 @@ impl SlotMatcher {
             .unwrap_or_default();
         let id = opt.id.trim().to_lowercase();
         self.categories.iter().any(|c| c.to_lowercase() == cat)
-            || self.ids.iter().any(|candidate| candidate.to_lowercase() == id)
+            || self
+                .ids
+                .iter()
+                .any(|candidate| candidate.to_lowercase() == id)
     }
 }
 
