@@ -2,16 +2,18 @@
 
 use std::time::{Duration, Instant};
 
-use crate::hub::{SessionDelta, TranscriptDeltaOp};
+use crate::hub::{SessionDelta, TranscriptDeltaOp, TranscriptEntry};
 use crate::DEFAULT_DELTA_COALESCE_WINDOW_MS;
 
 /// Coalesces high-frequency `TextAppend` and terminal-output `ToolCallPatch` operations
-/// within a configurable window (default 16 ms) while preserving strict structural ordering.
+/// within a configurable window (default 16 ms) while preserving strict structural ordering
+/// and immediate leading-edge delivery (0 ms first-token latency after idle).
 #[derive(Debug)]
 pub struct DeltaCoalescer {
     window: Duration,
     pending: Vec<TranscriptDeltaOp>,
     first_queued_at: Option<Instant>,
+    last_flush_at: Option<Instant>,
 }
 
 impl Default for DeltaCoalescer {
@@ -26,6 +28,7 @@ impl DeltaCoalescer {
             window: Duration::from_millis(window_ms as u64),
             pending: Vec::new(),
             first_queued_at: None,
+            last_flush_at: None,
         }
     }
 
@@ -37,17 +40,35 @@ impl DeltaCoalescer {
         self.pending.is_empty()
     }
 
+    /// Drops any buffered operations without emitting a batch (e.g. on session disconnect).
+    pub fn clear(&mut self) {
+        self.pending.clear();
+        self.first_queued_at = None;
+        self.last_flush_at = None;
+    }
+
     /// Pushes an operation into the coalescing buffer. Returns `true` if the batch should be
-    /// flushed immediately (structural state transition or coalescing window elapsed).
+    /// flushed immediately (leading-edge after idle, structural state transition, or coalescing
+    /// window elapsed).
     pub fn push(&mut self, op: TranscriptDeltaOp) -> bool {
         let now = Instant::now();
+        let was_empty = self.pending.is_empty();
         if self.first_queued_at.is_none() {
             self.first_queued_at = Some(now);
         }
 
+        // Leading-edge flush: if nothing is queued and at least one window has elapsed since
+        // the previous flush, deliver the very first chunk immediately for ~0 ms TTFT.
+        let leading_edge = was_empty
+            && self
+                .last_flush_at
+                .map_or(true, |last| now.duration_since(last) >= self.window);
+
         let urgent = matches!(
             op,
-            TranscriptDeltaOp::EntryFinalize { .. }
+            TranscriptDeltaOp::EntryAppend {
+                entry: TranscriptEntry::AssistantMessage { .. } | TranscriptEntry::Thought { .. },
+            } | TranscriptDeltaOp::EntryFinalize { .. }
                 | TranscriptDeltaOp::StatusUpdate { .. }
                 | TranscriptDeltaOp::TitleUpdate { .. }
                 | TranscriptDeltaOp::QueueReplace { .. }
@@ -111,7 +132,7 @@ impl DeltaCoalescer {
             }
         }
 
-        urgent || self.should_flush(now)
+        leading_edge || urgent || self.should_flush(now)
     }
 
     pub fn should_flush(&self, now: Instant) -> bool {
@@ -131,6 +152,7 @@ impl DeltaCoalescer {
             return None;
         }
         self.first_queued_at = None;
+        self.last_flush_at = Some(Instant::now());
         let ops = std::mem::take(&mut self.pending);
         Some(SessionDelta {
             session_id: session_id.to_string(),
@@ -167,6 +189,51 @@ mod tests {
         assert_eq!(batch.ops.len(), 1);
         match &batch.ops[0] {
             TranscriptDeltaOp::TextAppend { delta, .. } => assert_eq!(delta, "Hello world!"),
+            other => panic!("unexpected op {other:?}"),
+        }
+    }
+
+    #[test]
+    fn leading_edge_flushes_immediately_then_coalesces_burst() {
+        let mut coalescer = DeltaCoalescer::new(50);
+        // First token after idle triggers immediate leading-edge flush.
+        assert!(coalescer.push(TranscriptDeltaOp::TextAppend {
+            entry_id: "msg_1".to_string(),
+            field: "text".to_string(),
+            delta: "first".to_string(),
+            is_streaming: Some(true),
+        }));
+        let first = coalescer.flush("sess-1", 1).expect("first batch");
+        assert_eq!(first.ops.len(), 1);
+
+        // Immediate follow-up tokens within the 50 ms window buffer and coalesce.
+        assert!(!coalescer.push(TranscriptDeltaOp::TextAppend {
+            entry_id: "msg_1".to_string(),
+            field: "text".to_string(),
+            delta: " second".to_string(),
+            is_streaming: Some(true),
+        }));
+        assert!(!coalescer.push(TranscriptDeltaOp::TextAppend {
+            entry_id: "msg_1".to_string(),
+            field: "text".to_string(),
+            delta: " third".to_string(),
+            is_streaming: Some(true),
+        }));
+
+        // Urgent structural finalize flushes immediately.
+        assert!(coalescer.push(TranscriptDeltaOp::EntryFinalize {
+            entry_id: "msg_1".to_string(),
+            completed_at: None,
+            is_streaming: false,
+            exit_code: None,
+            duration_ms: None,
+            turn_usage: None,
+            turn_duration_ms: None,
+        }));
+        let second = coalescer.flush("sess-1", 2).expect("second batch");
+        assert_eq!(second.ops.len(), 2);
+        match &second.ops[0] {
+            TranscriptDeltaOp::TextAppend { delta, .. } => assert_eq!(delta, " second third"),
             other => panic!("unexpected op {other:?}"),
         }
     }

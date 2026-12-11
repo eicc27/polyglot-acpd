@@ -13,11 +13,12 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex, Notify};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -39,11 +40,12 @@ use crate::hub::{
     PromptDispatchMode, PromptQueueControlRequest, PromptSendRequest, ProviderAffinityRecord,
     ProviderAuthRequest, ProviderLogoutRequest, ProviderProbeRequest, ProviderRemoveRequest,
     ProviderUpsertRequest, QueuedPromptRecord, SendToSessionRequest, SessionConfigSetRequest,
-    SessionCreateRequest, SessionDiffsReadRequest, SessionDiffsResult, SessionEntryAppendRequest,
-    SessionForkRequest, SessionGoalControlRequest, SessionHeader, SessionHydrateRequest,
-    SessionIdRequest, SessionSearchHit, SessionSearchRequest, SessionSearchResult,
-    SessionSnapshotEvent, SessionStatus, SessionSubscribeRequest, SessionSwitchProviderRequest,
-    SessionUnsubscribeRequest, SessionUpdateRequest, TranscriptDeltaOp, TranscriptEntry,
+    SessionCreateRequest, SessionDiffsReadRequest, SessionDiffsResult, SessionDisconnectRequest,
+    SessionEntryAppendRequest, SessionForkRequest, SessionGoalControlRequest, SessionHeader,
+    SessionHydrateRequest, SessionIdRequest, SessionSearchHit, SessionSearchRequest,
+    SessionSearchResult, SessionSnapshotEvent, SessionStatus, SessionSubscribeRequest,
+    SessionSwitchProviderRequest, SessionUnsubscribeRequest, SessionUpdateRequest,
+    TranscriptDeltaOp, TranscriptEntry,
 };
 use crate::process::{resolve_executable, ManagedChild, SpawnConfig};
 use crate::provider::{
@@ -306,6 +308,14 @@ struct EngineInner {
     projects: Mutex<Vec<ProjectRecord>>,
     sessions: Mutex<HashMap<String, ManagedSession>>,
     approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
+    flush_notify: Arc<Notify>,
+    flush_pending: AtomicBool,
+}
+
+impl Drop for EngineInner {
+    fn drop(&mut self) {
+        self.flush_notify.notify_one();
+    }
 }
 
 /// Unified stateless-disk Rust ACP Engine speaking Polyglot Node/Hub Protocol v1.
@@ -334,7 +344,8 @@ impl AcpdEngine {
         };
 
         let agents = probe_agents(&manifests);
-        let (outbound_tx, _) = broadcast::channel(1024);
+        let (outbound_tx, _) = broadcast::channel(4096);
+        let flush_notify = Arc::new(Notify::new());
         let engine = Self {
             inner: Arc::new(EngineInner {
                 config,
@@ -346,18 +357,43 @@ impl AcpdEngine {
                 projects: Mutex::new(Vec::new()),
                 sessions: Mutex::new(HashMap::new()),
                 approvals: Mutex::new(HashMap::new()),
+                flush_notify: Arc::clone(&flush_notify),
+                flush_pending: AtomicBool::new(false),
             }),
         };
 
-        // Background 16 ms coalescer flusher (no-op unless deltas are queued).
-        let flusher = engine.clone();
-        let window_ms = flusher.inner.config.coalesce_window_ms.max(4) as u64;
+        // Event-driven coalescer flusher: parks with 0 Hz wakeups while idle,
+        // wakes immediately when deltas buffer, and drains at `window_ms` until quiet.
+        let weak_inner = Arc::downgrade(&engine.inner);
+        let window = Duration::from_millis(engine.inner.config.coalesce_window_ms.max(4) as u64);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(window_ms));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                interval.tick().await;
-                flusher.flush_due_deltas().await;
+                {
+                    let Some(inner) = weak_inner.upgrade() else {
+                        break;
+                    };
+                    if !inner.flush_pending.swap(false, Ordering::AcqRel) {
+                        drop(inner);
+                        flush_notify.notified().await;
+                        let Some(inner) = weak_inner.upgrade() else {
+                            break;
+                        };
+                        inner.flush_pending.store(false, Ordering::Release);
+                    }
+                }
+                loop {
+                    tokio::time::sleep(window).await;
+                    let Some(inner) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    let flusher = AcpdEngine {
+                        inner: Arc::clone(&inner),
+                    };
+                    let any_remaining = flusher.flush_due_deltas().await;
+                    if !any_remaining && !inner.flush_pending.swap(false, Ordering::AcqRel) {
+                        break;
+                    }
+                }
             }
         });
 
@@ -618,10 +654,12 @@ impl AcpdEngine {
                 Ok(req) => self.handle_session_delete(corr_id, req).await,
                 Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
             },
-            "session.disconnect" => match serde_json::from_value::<SessionIdRequest>(env.payload) {
-                Ok(req) => self.handle_session_disconnect(corr_id, req).await,
-                Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
-            },
+            "session.disconnect" => {
+                match serde_json::from_value::<SessionDisconnectRequest>(env.payload) {
+                    Ok(req) => self.handle_session_disconnect(corr_id, req).await,
+                    Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+                }
+            }
             "session.fork" => match serde_json::from_value::<SessionForkRequest>(env.payload) {
                 Ok(req) => self.handle_session_fork(corr_id, req).await,
                 Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
@@ -1010,17 +1048,28 @@ impl AcpdEngine {
         self.emit(self.build_node_inventory_envelope().await);
     }
 
-    async fn handle_session_disconnect(&self, corr_id: String, req: SessionIdRequest) {
+    async fn handle_session_disconnect(&self, corr_id: String, req: SessionDisconnectRequest) {
         let live_opt = {
             let mut map = self.inner.sessions.lock().await;
-            if let Some(sess) = map.get_mut(&req.session_id) {
+            if req.evict {
+                map.remove(&req.session_id).and_then(|mut s| s.live.take())
+            } else if let Some(sess) = map.get_mut(&req.session_id) {
                 sess.state.header.is_connected = false;
                 sess.state.acp_session_id = None;
+                sess.coalescer.clear();
+                sess.delta_ring.clear();
                 sess.live.take()
             } else {
                 None
             }
         };
+        if req.evict {
+            self.inner
+                .approvals
+                .lock()
+                .await
+                .retain(|_, a| a.event.session_id != req.session_id);
+        }
         if let Some(mut live) = live_opt {
             live.client.close().await;
             if let Some(mut child) = live.child.take() {
@@ -3011,12 +3060,16 @@ impl AcpdEngine {
                 sess.delta_ring.push(batch.clone());
                 self.emit_delta(batch);
             }
+        } else if !sess.coalescer.is_empty() {
+            self.inner.flush_pending.store(true, Ordering::Release);
+            self.inner.flush_notify.notify_one();
         }
     }
 
-    async fn flush_due_deltas(&self) {
+    async fn flush_due_deltas(&self) -> bool {
         let now = Instant::now();
         let mut map = self.inner.sessions.lock().await;
+        let mut any_remaining = false;
         for (sid, sess) in map.iter_mut() {
             if sess.coalescer.should_flush(now) {
                 let seq = sess.state.next_seq();
@@ -3024,8 +3077,11 @@ impl AcpdEngine {
                     sess.delta_ring.push(batch.clone());
                     self.emit_delta(batch);
                 }
+            } else if !sess.coalescer.is_empty() {
+                any_remaining = true;
             }
         }
+        any_remaining
     }
 
     fn emit_delta(&self, delta: crate::hub::SessionDelta) {

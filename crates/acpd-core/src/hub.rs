@@ -944,11 +944,24 @@ pub struct SessionUpdateRequest {
     pub bypass_permissions: Option<bool>,
 }
 
-/// `session.delete` or `session.disconnect` request payload.
+/// `session.delete` request payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionIdRequest {
     pub session_id: String,
+}
+
+/// `session.disconnect` request payload.
+///
+/// When `evict` is `true`, `acpd-core` also releases the cold in-memory session transcript and
+/// delta ring after tearing down the child process (the Host remains the durable source of truth
+/// and re-hydrates via `session.hydrate` if the session is later reopened).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDisconnectRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub evict: bool,
 }
 
 /// `session.fork` request payload.

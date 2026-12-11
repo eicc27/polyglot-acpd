@@ -184,6 +184,8 @@ unsafe fn read_optional_c_str(ptr: *const c_char) -> Result<Option<String>, Stri
 fn create_handle_internal(cfg: FfiEngineConfig) -> Result<AcpdHandle, String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .max_blocking_threads(32)
+        .thread_keep_alive(Duration::from_secs(3))
         .thread_name("acpd-ffi-rt")
         .enable_all()
         .build()
@@ -225,7 +227,15 @@ fn create_handle_internal(cfg: FfiEngineConfig) -> Result<AcpdHandle, String> {
                         sink_for_task.emit(encoded);
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    let lagged = json!({
+                        "v": HUB_PROTOCOL_VERSION,
+                        "type": "engine.lagged",
+                        "payload": { "skipped": skipped },
+                    });
+                    sink_for_task.emit(lagged.to_string());
+                    continue;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
