@@ -69,7 +69,7 @@ fn lookup_env(key: &str, env_overrides: Option<&BTreeMap<String, String>>) -> Op
 
 /// Resolves `command` to a concrete executable path on disk by checking:
 /// 1. Direct path (when `command` contains a path separator or exists directly)
-/// 2. `PATH` entries (respecting `PATHEXT` on Windows)
+/// 2. `PATH` entries (prioritizing `.exe`/`.cmd`/`.bat`/`.com` over extensionless POSIX shims on Windows)
 /// 3. Expanded `fallback_search_paths`
 pub fn resolve_executable(
     command: &str,
@@ -81,18 +81,11 @@ pub fn resolve_executable(
         return None;
     }
 
-    let direct = PathBuf::from(trimmed);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    #[cfg(windows)]
     if trimmed.contains('\\') || trimmed.contains('/') {
-        for ext in windows_pathext(env_overrides) {
-            let candidate = PathBuf::from(format!("{trimmed}{ext}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
+        return resolve_candidate_file(Path::new(trimmed));
+    }
+    if let Some(hit) = resolve_candidate_file(Path::new(trimmed)) {
+        return Some(hit);
     }
 
     if let Some(path_var) =
@@ -102,18 +95,8 @@ pub fn resolve_executable(
             if dir.as_os_str().is_empty() {
                 continue;
             }
-            let direct_candidate = dir.join(trimmed);
-            if direct_candidate.is_file() {
-                return Some(direct_candidate);
-            }
-            #[cfg(windows)]
-            {
-                for ext in windows_pathext(env_overrides) {
-                    let with_ext = dir.join(format!("{trimmed}{ext}"));
-                    if with_ext.is_file() {
-                        return Some(with_ext);
-                    }
-                }
+            if let Some(hit) = resolve_candidate_file(&dir.join(trimmed)) {
+                return Some(hit);
             }
         }
     }
@@ -121,23 +104,47 @@ pub fn resolve_executable(
     for template in fallback_search_paths {
         let expanded = expand_template(template, env_overrides);
         let candidate = PathBuf::from(expanded.trim());
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(hit) = resolve_candidate_file(&candidate) {
+            return Some(hit);
+        }
+        if candidate.is_dir() {
+            if let Some(hit) = resolve_candidate_file(&candidate.join(trimmed)) {
+                return Some(hit);
+            }
         }
     }
 
     None
 }
 
-#[cfg(windows)]
-fn windows_pathext(env_overrides: Option<&BTreeMap<String, String>>) -> Vec<String> {
-    let raw =
-        lookup_env("PATHEXT", env_overrides).unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
-    raw.split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect()
+fn resolve_candidate_file(candidate: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        // On Windows, PATHEXT executables (.exe/.cmd/.bat/.com) MUST take priority over
+        // extensionless POSIX shell shims (e.g., npm's `grok` / `npx` alongside `grok.cmd` /
+        // `npx.cmd`), which fail Win32 CreateProcess with os error 193.
+        if candidate.extension().is_none() {
+            let base = candidate.as_os_str().to_string_lossy();
+            for ext in [".exe", ".cmd", ".bat", ".com"] {
+                let with_ext = PathBuf::from(format!("{base}{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+            return None;
+        }
+        if candidate.is_file() {
+            return Some(candidate.to_path_buf());
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        if candidate.is_file() {
+            return Some(candidate.to_path_buf());
+        }
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -418,5 +425,51 @@ mod tests {
         let code = child.wait().await.expect("wait");
         assert_eq!(code, 0);
         assert!(output.contains("hello-acpd"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_prefers_cmd_over_extensionless_posix_npm_shim() {
+        let tmp = std::env::temp_dir().join(format!(
+            "acpd_win_shim_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        // Write an extensionless POSIX shim (like npm's `grok` / `npx`) alongside `grok.cmd`.
+        std::fs::write(tmp.join("grok"), "#!/bin/sh\necho posix\n").expect("write posix shim");
+        std::fs::write(
+            tmp.join("grok.cmd"),
+            "@echo off\r\necho grok-win-cmd-ok\r\n",
+        )
+        .expect("write cmd shim");
+
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), tmp.to_string_lossy().into_owned());
+
+        let resolved = resolve_executable("grok", &[], Some(&env)).expect("resolve grok.cmd");
+        assert_eq!(
+            resolved.extension().and_then(|e| e.to_str()),
+            Some("cmd"),
+            "must resolve grok.cmd rather than extensionless POSIX shim"
+        );
+
+        let mut child = ManagedChild::spawn(&SpawnConfig {
+            command: "grok".to_string(),
+            args: vec![],
+            working_dir: None,
+            env,
+            fallback_search_paths: vec![],
+        })
+        .expect("spawn grok.cmd");
+        let mut stdout = child.take_stdout().expect("stdout");
+        let mut output = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut output)
+            .await
+            .expect("read stdout");
+        let code = child.wait().await.expect("wait");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(code, 0);
+        assert!(output.contains("grok-win-cmd-ok"));
     }
 }
