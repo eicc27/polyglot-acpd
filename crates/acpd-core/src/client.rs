@@ -33,7 +33,7 @@ impl AcpClient {
         client_meta: Option<Value>,
     ) -> Result<InitializeResult> {
         let mut caps = json!({
-            "elicitation": { "form": true, "url": true }
+            "elicitation": { "form": {}, "url": {} }
         });
         if let Some(meta) = client_meta {
             if !meta.is_null() {
@@ -85,10 +85,26 @@ impl AcpClient {
             "cwd": cwd,
             "mcpServers": mcp_servers,
         });
+        let has_system_prompt = system_prompt.is_some();
         if let Some(sp) = system_prompt {
             params["systemPrompt"] = sp;
         }
-        let raw = self.peer.send_request("session/new", Some(params)).await?;
+        let raw = match self.peer.send_request("session/new", Some(params)).await {
+            Ok(raw) => raw,
+            Err(crate::error::AcpdError::Rpc { .. }) if has_system_prompt => {
+                // Retry gracefully without systemPrompt if a strict agent rejects the extension field.
+                self.peer
+                    .send_request(
+                        "session/new",
+                        Some(json!({
+                            "cwd": cwd,
+                            "mcpServers": mcp_servers,
+                        })),
+                    )
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
         Ok(serde_json::from_value(raw)?)
     }
 

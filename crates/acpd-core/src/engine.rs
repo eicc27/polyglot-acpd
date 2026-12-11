@@ -2563,6 +2563,29 @@ impl AcpdEngine {
         .await
         .map_err(|_| AcpdError::Timeout(format!("{} initialize timed out", manifest.name)))??;
 
+        let allow_http_mcp = init_result.supports_http_mcp()
+            || manifest.capabilities.force_http_mcp
+            || matches!(
+                manifest.provider_kind,
+                crate::hub::AgentProviderKind::Antigravity | crate::hub::AgentProviderKind::Codex
+            );
+        let filtered_mcp_servers: Vec<Value> = mcp_servers
+            .into_iter()
+            .filter(|srv| {
+                let kind = srv.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(kind, "http" | "sse") {
+                    allow_http_mcp
+                } else {
+                    true
+                }
+            })
+            .collect();
+        let effective_system_prompt = if init_result.has_session_capability("systemPrompt") {
+            system_prompt
+        } else {
+            None
+        };
+
         // 3-Tier Resume Ladder.
         let mut handoff_needed = false;
         let session_result = 'resume: {
@@ -2570,7 +2593,11 @@ impl AcpdEngine {
                 // Tier 1: session/resume
                 if init_result.has_session_capability("resume") {
                     if let Ok(res) = client
-                        .resume_session(&aff.acp_session_id, &workspace_path, mcp_servers.clone())
+                        .resume_session(
+                            &aff.acp_session_id,
+                            &workspace_path,
+                            filtered_mcp_servers.clone(),
+                        )
                         .await
                     {
                         break 'resume res;
@@ -2585,7 +2612,11 @@ impl AcpdEngine {
                         }
                     }
                     let load_res = client
-                        .load_session(&aff.acp_session_id, &workspace_path, mcp_servers.clone())
+                        .load_session(
+                            &aff.acp_session_id,
+                            &workspace_path,
+                            filtered_mcp_servers.clone(),
+                        )
                         .await;
                     {
                         let mut map = self.inner.sessions.lock().await;
@@ -2603,7 +2634,11 @@ impl AcpdEngine {
                 handoff_needed = true;
             }
             client
-                .new_session(&workspace_path, mcp_servers, system_prompt)
+                .new_session(
+                    &workspace_path,
+                    filtered_mcp_servers,
+                    effective_system_prompt,
+                )
                 .await?
         };
 

@@ -177,6 +177,15 @@ impl InitializeResult {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default()
     }
+
+    pub fn supports_http_mcp(&self) -> bool {
+        self.agent_capabilities
+            .get("mcpCapabilities")
+            .or_else(|| self.agent_capabilities.get("mcp_capabilities"))
+            .and_then(|v| v.get("http"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
 }
 
 /// Result returned from `session/new`, `session/resume`, `session/load`, or `session/fork`.
