@@ -239,6 +239,10 @@
     {
       "if": { "properties": { "type": { "const": "node.file.write" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/NodeFileWriteRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.mcp.call" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NodeMcpCallRequest" } } }
     }
   ],
   "$defs": {
@@ -261,6 +265,7 @@
         "node.skills.list",
         "node.file.read",
         "node.file.write",
+        "node.mcp.call",
         "projects.list",
         "projects.list.result",
         "projects.add",
@@ -1914,6 +1919,22 @@
         "path": { "type": "string", "minLength": 1 },
         "workspacePath": { "type": ["string", "null"] },
         "text": { "type": "string" }
+      }
+    },
+    "NodeMcpCallRequest": {
+      "type": "object",
+      "required": ["toolName"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": ["string", "null"] },
+        "toolName": { "type": "string", "minLength": 1 },
+        "args": { "type": "object", "additionalProperties": true },
+        "callerNodeId": { "type": ["string", "null"] },
+        "callerSessionId": { "type": ["string", "null"] },
+        "delegationChain": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
       }
     }
   }
