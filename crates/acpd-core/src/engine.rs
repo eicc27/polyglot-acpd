@@ -311,6 +311,10 @@ impl AcpdEngine {
             .map(|s| s.state.header.clone())
             .collect();
 
+        let mut capabilities = NodeCapabilities::default();
+        if self.inner.config.node_kind == NodeKind::AcpdDaemon {
+            capabilities.supports_local_shell = false;
+        }
         let payload = NodeRegister {
             node_id: self.inner.config.node_id.clone(),
             name: self.inner.config.node_name.clone(),
@@ -322,7 +326,7 @@ impl AcpdEngine {
                 .ok(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: HUB_PROTOCOL_VERSION,
-            capabilities: NodeCapabilities::default(),
+            capabilities,
             agents: self.inner.agents.clone(),
             active_workspace_path: None,
             active_session_id: None,
@@ -575,6 +579,17 @@ impl AcpdEngine {
                 },
                 Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
             },
+            "session.shell" | "shell.highlight" | "shell.complete" | "node.skills.list"
+            | "node.file.read" | "node.file.write" | "node.mcp.call" => {
+                self.emit_error(
+                    corr_id,
+                    "unsupported_in_headless_acpd",
+                    format!(
+                        "headless acpd does not implement desktop host RPC \"{}\"",
+                        env.message_type
+                    ),
+                );
+            }
             other => {
                 self.emit_error(
                     corr_id,
@@ -2101,5 +2116,40 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, session_id);
+    }
+
+    #[tokio::test]
+    async fn engine_recognizes_desktop_host_rpcs_with_structured_error() {
+        let engine = AcpdEngine::new(EngineConfig::default())
+            .await
+            .expect("engine");
+        let mut rx = engine.subscribe_events();
+
+        for msg_type in [
+            "session.shell",
+            "shell.highlight",
+            "shell.complete",
+            "node.skills.list",
+            "node.file.read",
+            "node.file.write",
+            "node.mcp.call",
+        ] {
+            let req_id = format!("req-{msg_type}");
+            let env = Envelope::new(req_id.clone(), msg_type, now_rfc3339(), json!({}));
+            engine.handle_envelope(env).await;
+
+            let reply = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let ev = rx.recv().await.unwrap();
+                    if ev.correlation_id.as_deref() == Some(req_id.as_str()) {
+                        break ev;
+                    }
+                }
+            })
+            .await
+            .expect("error reply");
+            assert_eq!(reply.message_type, "error");
+            assert_eq!(reply.payload["code"], "unsupported_in_headless_acpd");
+        }
     }
 }

@@ -102,7 +102,10 @@ fn build_node_register(args: &DaemonArgs, manifests: &[ProviderManifest]) -> Nod
         hostname: None,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         protocol_version: HUB_PROTOCOL_VERSION,
-        capabilities: NodeCapabilities::default(),
+        capabilities: NodeCapabilities {
+            supports_local_shell: false,
+            ..NodeCapabilities::default()
+        },
         agents,
         active_workspace_path: None,
         active_session_id: None,
