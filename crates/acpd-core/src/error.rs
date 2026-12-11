@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 use thiserror::Error;
 
-/// Errors returned by `acpd-core` specification loaders, transport, SQLite store, and engine.
+/// Errors returned by `acpd-core` specification loaders, transport, and runtime engine.
 #[derive(Debug, Error)]
 pub enum AcpdError {
     #[error("I/O error reading {path}: {source}")]
@@ -45,9 +45,6 @@ pub enum AcpdError {
 
     #[error("Not found: {0}")]
     NotFound(String),
-
-    #[error("Database error: {0}")]
-    Database(String),
 
     #[error("Protocol error: {0}")]
     Protocol(String),

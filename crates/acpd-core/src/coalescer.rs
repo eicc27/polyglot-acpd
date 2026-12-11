@@ -47,7 +47,11 @@ impl DeltaCoalescer {
 
         let urgent = matches!(
             op,
-            TranscriptDeltaOp::EntryFinalize { .. } | TranscriptDeltaOp::StatusUpdate { .. }
+            TranscriptDeltaOp::EntryFinalize { .. }
+                | TranscriptDeltaOp::StatusUpdate { .. }
+                | TranscriptDeltaOp::TitleUpdate { .. }
+                | TranscriptDeltaOp::QueueReplace { .. }
+                | TranscriptDeltaOp::AffinitiesReplace { .. }
         );
 
         match (self.pending.last_mut(), &op) {

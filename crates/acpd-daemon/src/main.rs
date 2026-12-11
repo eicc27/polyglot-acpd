@@ -38,7 +38,7 @@ struct DaemonArgs {
     #[arg(long, default_value = "spec/providers")]
     providers_dir: PathBuf,
 
-    /// Directory for persisted WAL SQLite + FTS5 database (`acpd.db`). Uses in-memory DB if omitted.
+    /// Legacy optional data directory flag (accepted for CLI compatibility; acpd is stateless-disk).
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
@@ -104,6 +104,7 @@ fn build_node_register(args: &DaemonArgs, manifests: &[ProviderManifest]) -> Nod
         protocol_version: HUB_PROTOCOL_VERSION,
         capabilities: NodeCapabilities {
             supports_local_shell: false,
+            supports_fts_search: false,
             ..NodeCapabilities::default()
         },
         agents,
@@ -140,22 +141,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let _ = &args.data_dir;
     let engine = AcpdEngine::new(EngineConfig {
         node_id: args.node_id.clone(),
         node_name: args.node_name.clone(),
         node_kind: NodeKind::AcpdDaemon,
         providers_dir: None,
         manifests,
-        data_dir: args.data_dir.clone(),
         ..Default::default()
     })
     .await?;
 
+    let provider_count = engine.manifests_snapshot().await.len();
     info!(
         node_id = %engine.node_id(),
-        providers = engine.manifests().len(),
+        providers = provider_count,
         protocol_version = HUB_PROTOCOL_VERSION,
-        "Initialized polyglot-acpd engine"
+        "Initialized stateless polyglot-acpd engine"
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

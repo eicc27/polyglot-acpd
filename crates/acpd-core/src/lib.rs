@@ -1,5 +1,5 @@
 //! Core protocol types, provider manifests, ACP transport, deterministic reducer,
-//! WAL SQLite + FTS5 store, and Node/Hub Protocol v1 engine for `polyglot-acpd`.
+//! in-memory sync primitives, and stateless-disk Node/Hub Protocol v1 engine for `polyglot-acpd`.
 
 pub mod acp;
 pub mod client;
@@ -10,7 +10,6 @@ pub mod hub;
 pub mod process;
 pub mod provider;
 pub mod reducer;
-pub mod store;
 pub mod sync;
 pub mod transport;
 

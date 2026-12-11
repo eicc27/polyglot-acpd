@@ -11,8 +11,8 @@ use crate::acp::{
     SessionPromptResult, StopReason, ToolCallContent, ToolCallStatus,
 };
 use crate::hub::{
-    AgentActivityState, SessionHeader, SessionStatus, SessionUsage, TranscriptDeltaOp,
-    TranscriptEntry,
+    AgentActivityState, PromptAttachmentSummary, SessionDiffRecord, SessionHeader, SessionStatus,
+    SessionUsage, TranscriptDeltaOp, TranscriptEntry,
 };
 
 /// Normalized in-memory state of a single Polyglot session.
@@ -154,19 +154,49 @@ impl SessionState {
         source_session_title: Option<String>,
         delegation_depth: Option<u32>,
     ) -> Vec<TranscriptDeltaOp> {
+        self.apply_user_prompt_rich(
+            text,
+            now,
+            is_steered,
+            Vec::new(),
+            None,
+            None,
+            source_session_id,
+            source_session_title,
+            delegation_depth,
+            None,
+        )
+    }
+
+    /// Appends a rich user prompt (including attachment summaries, skill badge, and device attribution).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_user_prompt_rich(
+        &mut self,
+        text: impl Into<String>,
+        now: &str,
+        is_steered: bool,
+        attachments: Vec<PromptAttachmentSummary>,
+        invoked_skill_label: Option<String>,
+        compat_notice: Option<String>,
+        source_session_id: Option<String>,
+        source_session_title: Option<String>,
+        delegation_depth: Option<u32>,
+        sender_device_name: Option<String>,
+    ) -> Vec<TranscriptDeltaOp> {
         let mut ops = self.finalize_streaming_tail(now);
         let id = self.next_entry_id("user");
         let entry = TranscriptEntry::UserPrompt {
             id,
             timestamp: now.to_string(),
             text: text.into(),
-            attachments: Vec::new(),
-            invoked_skill_label: None,
-            compat_notice: None,
+            attachments,
+            invoked_skill_label,
+            compat_notice,
             is_steered,
             source_session_id,
             source_session_title,
             delegation_depth,
+            sender_device_name,
         };
         self.entries.push(entry.clone());
         self.header.entry_count = self.entries.len() as u64;
@@ -182,6 +212,76 @@ impl SessionState {
             last_stop_reason: None,
         });
         ops
+    }
+
+    /// Appends or upserts an external host-ledger entry (e.g. `LocalShell`, `ProviderHandoff`).
+    pub fn append_or_upsert_entry(
+        &mut self,
+        entry: TranscriptEntry,
+        upsert: bool,
+        now: &str,
+    ) -> Vec<TranscriptDeltaOp> {
+        self.header.updated_at = Some(now.to_string());
+        if upsert {
+            let incoming_id = entry_id_of(&entry).to_string();
+            if let Some(existing) = self
+                .entries
+                .iter_mut()
+                .find(|e| entry_id_of(e) == incoming_id)
+            {
+                *existing = entry.clone();
+                return vec![TranscriptDeltaOp::EntryUpdate {
+                    entry_id: incoming_id,
+                    entry,
+                }];
+            }
+        }
+        self.entries.push(entry.clone());
+        self.header.entry_count = self.entries.len() as u64;
+        vec![TranscriptDeltaOp::EntryAppend { entry }]
+    }
+
+    /// Collects all file diffs recorded in tool calls within this session.
+    pub fn collect_diffs(&self, path_filter: Option<&str>) -> Vec<SessionDiffRecord> {
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            if let TranscriptEntry::ToolCall {
+                id,
+                tool_call_id,
+                content,
+                ..
+            } = entry
+            {
+                for item in content {
+                    if let ToolCallContent::Diff {
+                        path,
+                        old_text,
+                        new_text,
+                    } = item
+                    {
+                        if let Some(filter) = path_filter {
+                            if path != filter {
+                                continue;
+                            }
+                        }
+                        out.push(SessionDiffRecord {
+                            entry_id: id.clone(),
+                            tool_call_id: tool_call_id.clone(),
+                            path: path.clone(),
+                            old_text: old_text.clone(),
+                            new_text: new_text.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Synchronizes internal entry ID counter after hydrating historical entries from external storage.
+    pub fn sync_entry_counter_from_hydrated(&mut self) {
+        self.entry_counter = self.entries.len() as u64;
+        self.header.entry_count = self.entries.len() as u64;
     }
 
     /// Applies one parsed ACP update and returns the resulting normalized delta ops.
@@ -214,8 +314,11 @@ impl SessionState {
             } => {
                 let mut ops = Vec::new();
                 if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    if self.header.custom_title.is_none() {
+                    if self.header.custom_title.is_none() && self.header.title != t {
                         self.header.title = t.to_string();
+                        ops.push(TranscriptDeltaOp::TitleUpdate {
+                            title: t.to_string(),
+                        });
                     }
                 }
                 if let Some(g) = goal {
@@ -699,7 +802,7 @@ impl SessionState {
         self.refresh_header_config_fields();
     }
 
-    fn refresh_header_config_fields(&mut self) {
+    pub fn refresh_header_config_fields(&mut self) {
         for opt in &self.config_options {
             let cat = opt.category.as_deref().unwrap_or("");
             if cat == "model" || opt.id == "model" {
@@ -758,6 +861,70 @@ fn apply_terminal_meta_to_content(
         output: output_delta.map(ToString::to_string),
         exit_code,
     });
+}
+
+/// Returns the canonical entry ID for any [`TranscriptEntry`] variant.
+pub fn entry_id_of(entry: &TranscriptEntry) -> &str {
+    match entry {
+        TranscriptEntry::UserPrompt { id, .. }
+        | TranscriptEntry::LocalShell { id, .. }
+        | TranscriptEntry::ProviderHandoff { id, .. }
+        | TranscriptEntry::Thought { id, .. }
+        | TranscriptEntry::AssistantMessage { id, .. }
+        | TranscriptEntry::ToolCall { id, .. } => id,
+    }
+}
+
+/// Extracts plain searchable text from a [`TranscriptEntry`] for in-memory session search.
+pub fn entry_searchable_text(entry: &TranscriptEntry) -> String {
+    match entry {
+        TranscriptEntry::UserPrompt { text, .. }
+        | TranscriptEntry::Thought { text, .. }
+        | TranscriptEntry::AssistantMessage { text, .. } => text.clone(),
+        TranscriptEntry::LocalShell {
+            command,
+            stdout,
+            stderr,
+            ..
+        } => format!("{command}\n{stdout}\n{stderr}"),
+        TranscriptEntry::ProviderHandoff {
+            to_agent_name,
+            summary_note,
+            ..
+        } => format!("{to_agent_name} {}", summary_note.as_deref().unwrap_or("")),
+        TranscriptEntry::ToolCall { title, content, .. } => {
+            let mut out = title.clone();
+            for item in content {
+                match item {
+                    ToolCallContent::Content { content } => {
+                        if let crate::acp::ContentBlock::Text { text } = content {
+                            out.push('\n');
+                            out.push_str(text);
+                        }
+                    }
+                    ToolCallContent::Diff { path, new_text, .. } => {
+                        out.push('\n');
+                        out.push_str(path);
+                        out.push('\n');
+                        out.push_str(new_text);
+                    }
+                    ToolCallContent::Terminal {
+                        command, output, ..
+                    } => {
+                        if let Some(c) = command {
+                            out.push('\n');
+                            out.push_str(c);
+                        }
+                        if let Some(o) = output {
+                            out.push('\n');
+                            out.push_str(o);
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
 }
 
 #[cfg(test)]

@@ -5,9 +5,9 @@
 //!    Flutter's `packages/acp` + `AgentConnection` (Win32 Job Objects / Unix process groups,
 //!    streaming NDJSON JSON-RPC 2.0 peer, wire logs, stderr streaming, and zero-polling push
 //!    callbacks via Dart `NativeCallable.listener`).
-//! 2. **High-level Node/Hub Protocol v1 Engine (`acpd_engine_*`):** Full stateful ACP engine
-//!    (3-tier cold resume, 16 ms coalesced deltas, WAL SQLite + FTS5, single-winner approvals)
-//!    matching `acpd-daemon` 1:1.
+//! 2. **High-level Node/Hub Protocol v1 Engine (`acpd_engine_*`):** Stateless-disk ACP runtime
+//!    (3-tier cold resume via `session.hydrate`, 16 ms coalesced deltas, in-memory sync ring,
+//!    single-winner approvals) matching `acpd-daemon` 1:1.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -196,6 +196,7 @@ fn create_handle_internal(cfg: FfiEngineConfig) -> Result<AcpdHandle, String> {
         manifests.push(parsed);
     }
 
+    let _ = cfg.data_dir;
     let engine_config = EngineConfig {
         node_id: cfg.node_id.unwrap_or_else(|| "desktop-ffi".to_string()),
         node_name: cfg
@@ -204,7 +205,6 @@ fn create_handle_internal(cfg: FfiEngineConfig) -> Result<AcpdHandle, String> {
         node_kind: NodeKind::Desktop,
         providers_dir: cfg.providers_dir.map(PathBuf::from),
         manifests,
-        data_dir: cfg.data_dir.map(PathBuf::from),
         coalesce_window_ms: cfg
             .coalesce_window_ms
             .unwrap_or(acpd_core::DEFAULT_DELTA_COALESCE_WINDOW_MS),

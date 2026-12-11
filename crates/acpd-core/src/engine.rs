@@ -1,8 +1,13 @@
-//! Full Polyglot Node/Hub Protocol v1 engine (`AcpdEngine`).
+//! Full Polyglot Node/Hub Protocol v1 stateless-disk compute runtime (`AcpdEngine`).
 //!
 //! Shared identically by:
-//! - `acpd-daemon` (headless UDS / loopback WS backend for `polyglot-server`)
-//! - `acpd-ffi` (zero-IPC-hop embedded engine for `polyglot-client` Desktop)
+//! - `acpd-daemon` (headless AF_UNIX UDS / loopback WS backend for `polyglot-server`)
+//! - `acpd-ffi` (zero-IPC-hop embedded runtime for `polyglot-client` Desktop)
+//!
+//! Architectural invariant: `acpd-core` holds **no disk database** (no SQLite). Durable session
+//! storage, FTS indexing, and cloud sync belong to the Control Plane / Host, which hydrates cold
+//! sessions via `session.hydrate` and persists normalized `session.delta` / `AffinitiesReplace`
+//! events to its own store (local Desktop SQLite, pure-Go SQLite, or PostgreSQL).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
@@ -19,7 +24,7 @@ use uuid::Uuid;
 use crate::acp::{
     encode_grok_ask_user_response, error_codes, normalize_grok_ask_user_question,
     parse_session_update, ContentBlock, ElicitationRequest, ElicitationResponse,
-    GrokAskUserQuestionParams, InitializeResult, JsonRpcError, PermissionRequest,
+    GrokAskUserQuestionParams, InitializeResult, JsonRpcError, PermissionOption, PermissionRequest,
     SessionUpdateNotification,
 };
 use crate::client::AcpClient;
@@ -30,20 +35,28 @@ use crate::hub::{
     ApprovalKind, ApprovalOutcome, ApprovalRequestedEvent, ApprovalResolvedEvent, Envelope,
     ErrorPayload, NodeCapabilities, NodeHeartbeat, NodeInventory, NodeKind, NodeRegister,
     NodeStatus, PendingPermissionPayload, PlatformKind, ProjectAddRequest, ProjectRecord,
-    ProjectRemoveRequest, PromptCancelRequest, PromptDispatchMode, PromptSendRequest,
-    SendToSessionRequest, SessionConfigSetRequest, SessionCreateRequest, SessionHeader,
-    SessionSearchRequest, SessionSearchResult, SessionSnapshotEvent, SessionStatus,
-    SessionSubscribeRequest, SessionUnsubscribeRequest, TranscriptDeltaOp, TranscriptEntry,
+    ProjectRemoveRequest, ProjectUpdateRequest, PromptAttachmentSummary, PromptCancelRequest,
+    PromptDispatchMode, PromptQueueControlRequest, PromptSendRequest, ProviderAffinityRecord,
+    ProviderAuthRequest, ProviderLogoutRequest, ProviderProbeRequest, ProviderRemoveRequest,
+    ProviderUpsertRequest, QueuedPromptRecord, SendToSessionRequest, SessionConfigSetRequest,
+    SessionCreateRequest, SessionDiffsReadRequest, SessionDiffsResult, SessionEntryAppendRequest,
+    SessionForkRequest, SessionGoalControlRequest, SessionHeader, SessionHydrateRequest,
+    SessionIdRequest, SessionSearchHit, SessionSearchRequest, SessionSearchResult,
+    SessionSnapshotEvent, SessionStatus, SessionSubscribeRequest, SessionSwitchProviderRequest,
+    SessionUnsubscribeRequest, SessionUpdateRequest, TranscriptDeltaOp, TranscriptEntry,
 };
 use crate::process::{resolve_executable, ManagedChild, SpawnConfig};
-use crate::provider::{load_providers_from_dir, ProviderManifest};
-use crate::reducer::SessionState;
-use crate::store::{ProviderAffinity, SqliteStore};
+use crate::provider::{
+    load_providers_from_dir, ConfigSlotsConfig, LaunchConfig, PlatformSearchPaths,
+    ProviderAuthConfig, ProviderCapabilities, ProviderExtensions, ProviderManifest,
+};
+use crate::reducer::{entry_id_of, entry_searchable_text, SessionState};
 use crate::sync::{DeltaRingBuffer, IdempotencyWindow, ReplayDecision};
 use crate::transport::{JsonRpcPeer, PeerEvent, RequestResponder};
 use crate::{now_rfc3339, DEFAULT_DELTA_COALESCE_WINDOW_MS, HUB_PROTOCOL_VERSION};
 
 const MAX_DELEGATION_DEPTH: usize = 5;
+const BYPASS_PERMISSIONS_MODE_ID: &str = "bypass-permissions";
 
 /// Result of opening a live ACP transport connection for a provider.
 pub struct ConnectedTransport {
@@ -59,6 +72,7 @@ pub trait AgentTransportFactory: Send + Sync {
         &'a self,
         manifest: &'a ProviderManifest,
         working_dir: &'a str,
+        env_overrides: &'a BTreeMap<String, String>,
     ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>>;
 }
 
@@ -70,6 +84,7 @@ impl AgentTransportFactory for ProcessTransportFactory {
         &'a self,
         manifest: &'a ProviderManifest,
         working_dir: &'a str,
+        env_overrides: &'a BTreeMap<String, String>,
     ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
         Box::pin(async move {
             let fallback_paths = if cfg!(windows) {
@@ -77,11 +92,15 @@ impl AgentTransportFactory for ProcessTransportFactory {
             } else {
                 manifest.fallback_search_paths.unix.clone()
             };
+            let mut merged_env = manifest.launch.env_templates.clone();
+            for (k, v) in env_overrides {
+                merged_env.insert(k.clone(), v.clone());
+            }
             let config = SpawnConfig {
                 command: manifest.launch.command.clone(),
                 args: manifest.launch.args.clone(),
                 working_dir: (!working_dir.trim().is_empty()).then(|| PathBuf::from(working_dir)),
-                env: manifest.launch.env_templates.clone(),
+                env: merged_env,
                 fallback_search_paths: fallback_paths,
             };
             let mut child = ManagedChild::spawn(&config)?;
@@ -116,7 +135,7 @@ impl AgentTransportFactory for ProcessTransportFactory {
     }
 }
 
-/// Configuration for creating an [`AcpdEngine`].
+/// Configuration for creating a stateless-disk [`AcpdEngine`].
 #[derive(Clone)]
 pub struct EngineConfig {
     pub node_id: String,
@@ -124,7 +143,6 @@ pub struct EngineConfig {
     pub node_kind: NodeKind,
     pub providers_dir: Option<PathBuf>,
     pub manifests: Vec<ProviderManifest>,
-    pub data_dir: Option<PathBuf>,
     pub coalesce_window_ms: u32,
 }
 
@@ -136,7 +154,6 @@ impl Default for EngineConfig {
             node_kind: NodeKind::AcpdDaemon,
             providers_dir: None,
             manifests: Vec::new(),
-            data_dir: None,
             coalesce_window_ms: DEFAULT_DELTA_COALESCE_WINDOW_MS,
         }
     }
@@ -144,10 +161,49 @@ impl Default for EngineConfig {
 
 #[derive(Debug, Clone)]
 struct QueuedPrompt {
+    id: String,
     prompt: String,
+    blocks: Vec<ContentBlock>,
+    attachments: Vec<PromptAttachmentSummary>,
+    invoked_skill_label: Option<String>,
+    compat_notice: Option<String>,
+    workflow_mode_name: Option<String>,
+    sender_device_name: Option<String>,
     source_session_id: Option<String>,
     source_session_title: Option<String>,
     delegation_depth: Option<u32>,
+    created_at: String,
+}
+
+impl QueuedPrompt {
+    fn to_record(&self) -> QueuedPromptRecord {
+        QueuedPromptRecord {
+            id: self.id.clone(),
+            text: self.prompt.clone(),
+            blocks: self.blocks.clone(),
+            attachments: self.attachments.clone(),
+            workflow_mode_name: self.workflow_mode_name.clone(),
+            sender_device_name: self.sender_device_name.clone(),
+            created_at: Some(self.created_at.clone()),
+        }
+    }
+
+    fn from_record(rec: QueuedPromptRecord) -> Self {
+        Self {
+            id: rec.id,
+            prompt: rec.text,
+            blocks: rec.blocks,
+            attachments: rec.attachments,
+            invoked_skill_label: None,
+            compat_notice: None,
+            workflow_mode_name: rec.workflow_mode_name,
+            sender_device_name: rec.sender_device_name,
+            source_session_id: None,
+            source_session_title: None,
+            delegation_depth: None,
+            created_at: rec.created_at.unwrap_or_else(now_rfc3339),
+        }
+    }
 }
 
 enum ApprovalResponderKind {
@@ -175,18 +231,76 @@ struct ManagedSession {
     coalescer: DeltaCoalescer,
     delta_ring: DeltaRingBuffer,
     idempotency: IdempotencyWindow,
+    provider_affinities: BTreeMap<String, ProviderAffinityRecord>,
+    mcp_servers: Vec<Value>,
+    system_prompt: Option<Value>,
+    env_overrides: BTreeMap<String, String>,
+    bypass_permissions: bool,
     queued_prompts: VecDeque<QueuedPrompt>,
+    is_queue_paused: bool,
+    queue_pause_reason: Option<String>,
     pending_handoff_context: Option<String>,
     replaying_load: bool,
     subscribers: u32,
 }
 
+impl ManagedSession {
+    fn new(
+        state: SessionState,
+        coalesce_window_ms: u32,
+        mcp_servers: Vec<Value>,
+        system_prompt: Option<Value>,
+        env_overrides: BTreeMap<String, String>,
+        bypass_permissions: bool,
+    ) -> Self {
+        Self {
+            state,
+            live: None,
+            coalescer: DeltaCoalescer::new(coalesce_window_ms),
+            delta_ring: DeltaRingBuffer::default(),
+            idempotency: IdempotencyWindow::default(),
+            provider_affinities: BTreeMap::new(),
+            mcp_servers,
+            system_prompt,
+            env_overrides,
+            bypass_permissions,
+            queued_prompts: VecDeque::new(),
+            is_queue_paused: false,
+            queue_pause_reason: None,
+            pending_handoff_context: None,
+            replaying_load: false,
+            subscribers: 0,
+        }
+    }
+
+    fn queue_records(&self) -> Vec<QueuedPromptRecord> {
+        self.queued_prompts
+            .iter()
+            .map(QueuedPrompt::to_record)
+            .collect()
+    }
+
+    fn queue_replace_op(&self) -> TranscriptDeltaOp {
+        TranscriptDeltaOp::QueueReplace {
+            queued_prompts: self.queue_records(),
+            is_paused: self.is_queue_paused,
+            pause_reason: self.queue_pause_reason.clone(),
+        }
+    }
+
+    fn affinities_replace_op(&self) -> TranscriptDeltaOp {
+        TranscriptDeltaOp::AffinitiesReplace {
+            provider_affinities: self.provider_affinities.clone(),
+            acp_session_id: self.state.acp_session_id.clone(),
+        }
+    }
+}
+
 struct EngineInner {
     config: EngineConfig,
     started_at: Instant,
-    store: SqliteStore,
-    manifests: Vec<ProviderManifest>,
-    agents: Vec<AgentDescriptor>,
+    manifests: Mutex<Vec<ProviderManifest>>,
+    agents: Mutex<Vec<AgentDescriptor>>,
     transport_factory: Arc<dyn AgentTransportFactory>,
     outbound_tx: broadcast::Sender<Envelope>,
     projects: Mutex<Vec<ProjectRecord>>,
@@ -194,7 +308,7 @@ struct EngineInner {
     approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
 }
 
-/// Unified Rust ACP Engine speaking Polyglot Node/Hub Protocol v1.
+/// Unified stateless-disk Rust ACP Engine speaking Polyglot Node/Hub Protocol v1.
 #[derive(Clone)]
 pub struct AcpdEngine {
     inner: Arc<EngineInner>,
@@ -220,54 +334,22 @@ impl AcpdEngine {
         };
 
         let agents = probe_agents(&manifests);
-        let store = match &config.data_dir {
-            Some(dir) => SqliteStore::open(&dir.join("acpd.db"))?,
-            None => SqliteStore::in_memory()?,
-        };
-
-        // Cold-restore projects and sessions from SQLite WAL at 0% idle CPU.
-        let projects = store.list_projects().await.unwrap_or_default();
-        let cold_headers = store.list_session_headers().await.unwrap_or_default();
-        let mut sessions = HashMap::new();
-        for header in cold_headers {
-            if let Ok(Some(mut state)) = store.load_session_state(header.id.clone()).await {
-                state.header.is_connected = false;
-                state.header.is_cold_restored = true;
-                state.header.node_id = Some(config.node_id.clone());
-                sessions.insert(
-                    state.header.id.clone(),
-                    ManagedSession {
-                        state,
-                        live: None,
-                        coalescer: DeltaCoalescer::new(config.coalesce_window_ms),
-                        delta_ring: DeltaRingBuffer::default(),
-                        idempotency: IdempotencyWindow::default(),
-                        queued_prompts: VecDeque::new(),
-                        pending_handoff_context: None,
-                        replaying_load: false,
-                        subscribers: 0,
-                    },
-                );
-            }
-        }
-
-        let (outbound_tx, _) = broadcast::channel(512);
+        let (outbound_tx, _) = broadcast::channel(1024);
         let engine = Self {
             inner: Arc::new(EngineInner {
                 config,
                 started_at: Instant::now(),
-                store,
-                manifests,
-                agents,
+                manifests: Mutex::new(manifests),
+                agents: Mutex::new(agents),
                 transport_factory,
                 outbound_tx,
-                projects: Mutex::new(projects),
-                sessions: Mutex::new(sessions),
+                projects: Mutex::new(Vec::new()),
+                sessions: Mutex::new(HashMap::new()),
                 approvals: Mutex::new(HashMap::new()),
             }),
         };
 
-        // Background 16 ms coalescer flusher (sleeps lazily unless deltas are queued).
+        // Background 16 ms coalescer flusher (no-op unless deltas are queued).
         let flusher = engine.clone();
         let window_ms = flusher.inner.config.coalesce_window_ms.max(4) as u64;
         tokio::spawn(async move {
@@ -291,17 +373,14 @@ impl AcpdEngine {
         &self.inner.config.node_id
     }
 
-    pub fn manifests(&self) -> &[ProviderManifest] {
-        &self.inner.manifests
+    pub async fn manifests_snapshot(&self) -> Vec<ProviderManifest> {
+        self.inner.manifests.lock().await.clone()
     }
 
-    pub fn store(&self) -> &SqliteStore {
-        &self.inner.store
-    }
-
-    /// Builds the `node.register` envelope including agents, projects, and cold/warm session headers.
+    /// Builds the `node.register` envelope including agents, projects, and live/hydrated session headers.
     pub async fn build_node_register_envelope(&self) -> Envelope {
         let projects = self.inner.projects.lock().await.clone();
+        let agents = self.inner.agents.lock().await.clone();
         let sessions: Vec<SessionHeader> = self
             .inner
             .sessions
@@ -314,6 +393,7 @@ impl AcpdEngine {
         let mut capabilities = NodeCapabilities::default();
         if self.inner.config.node_kind == NodeKind::AcpdDaemon {
             capabilities.supports_local_shell = false;
+            capabilities.supports_fts_search = false;
         }
         let payload = NodeRegister {
             node_id: self.inner.config.node_id.clone(),
@@ -327,7 +407,7 @@ impl AcpdEngine {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: HUB_PROTOCOL_VERSION,
             capabilities,
-            agents: self.inner.agents.clone(),
+            agents,
             active_workspace_path: None,
             active_session_id: None,
             projects,
@@ -346,6 +426,7 @@ impl AcpdEngine {
     /// Builds a `node.inventory` envelope reflecting current projects, sessions, and agents.
     pub async fn build_node_inventory_envelope(&self) -> Envelope {
         let projects = self.inner.projects.lock().await.clone();
+        let agents = self.inner.agents.lock().await.clone();
         let sessions: Vec<SessionHeader> = self
             .inner
             .sessions
@@ -360,7 +441,7 @@ impl AcpdEngine {
             active_session_id: None,
             projects,
             sessions,
-            agents: self.inner.agents.clone(),
+            agents,
         };
         let mut env = Envelope::new(
             new_msg_id(),
@@ -419,9 +500,7 @@ impl AcpdEngine {
             .unwrap_or_else(|| env.id.clone());
 
         match env.message_type.as_str() {
-            "ack" | "node.presence" | "node.heartbeat" | "approval.resolved" => {
-                // Control/echo frames from Hub require no further action.
-            }
+            "ack" | "node.presence" | "node.heartbeat" | "approval.resolved" => {}
             "projects.list" => {
                 let projects = self.inner.projects.lock().await.clone();
                 let mut reply = Envelope::new(
@@ -456,24 +535,41 @@ impl AcpdEngine {
                         workspaces: Vec::new(),
                         created_at_ms: Some(chrono::Utc::now().timestamp_millis() as u64),
                     };
-                    if let Err(err) = self.inner.store.upsert_project(project.clone()).await {
-                        self.emit_error(corr_id, "database_error", err.to_string());
-                        return;
-                    }
                     self.inner.projects.lock().await.push(project);
                     self.emit_ack(corr_id, Some("project_added".to_string()), None);
                     self.emit(self.build_node_inventory_envelope().await);
                 }
                 Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
             },
+            "projects.update" => {
+                match serde_json::from_value::<ProjectUpdateRequest>(env.payload) {
+                    Ok(req) => {
+                        let mut list = self.inner.projects.lock().await;
+                        if let Some(proj) = list.iter_mut().find(|p| p.id == req.project_id) {
+                            if let Some(name) = req.name {
+                                proj.display_name = name.clone();
+                                proj.name = Some(name);
+                            }
+                            if let Some(pinned) = req.pinned {
+                                proj.pinned = pinned;
+                            }
+                            drop(list);
+                            self.emit_ack(corr_id, Some("project_updated".to_string()), None);
+                            self.emit(self.build_node_inventory_envelope().await);
+                        } else {
+                            self.emit_error(
+                                corr_id,
+                                "project_not_found",
+                                format!("project \"{}\" not found", req.project_id),
+                            );
+                        }
+                    }
+                    Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+                }
+            }
             "projects.remove" => {
                 match serde_json::from_value::<ProjectRemoveRequest>(env.payload) {
                     Ok(req) => {
-                        let _ = self
-                            .inner
-                            .store
-                            .remove_project(req.project_id.clone())
-                            .await;
                         self.inner
                             .projects
                             .lock()
@@ -508,6 +604,52 @@ impl AcpdEngine {
                 Ok(req) => self.handle_session_create(corr_id, req).await,
                 Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
             },
+            "session.hydrate" => {
+                match serde_json::from_value::<SessionHydrateRequest>(env.payload) {
+                    Ok(req) => self.handle_session_hydrate(corr_id, req).await,
+                    Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+                }
+            }
+            "session.update" => match serde_json::from_value::<SessionUpdateRequest>(env.payload) {
+                Ok(req) => self.handle_session_update(corr_id, req).await,
+                Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+            },
+            "session.delete" => match serde_json::from_value::<SessionIdRequest>(env.payload) {
+                Ok(req) => self.handle_session_delete(corr_id, req).await,
+                Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+            },
+            "session.disconnect" => match serde_json::from_value::<SessionIdRequest>(env.payload) {
+                Ok(req) => self.handle_session_disconnect(corr_id, req).await,
+                Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+            },
+            "session.fork" => match serde_json::from_value::<SessionForkRequest>(env.payload) {
+                Ok(req) => self.handle_session_fork(corr_id, req).await,
+                Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+            },
+            "session.switch_provider" => {
+                match serde_json::from_value::<SessionSwitchProviderRequest>(env.payload) {
+                    Ok(req) => self.handle_session_switch_provider(corr_id, req).await,
+                    Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+                }
+            }
+            "session.goal.control" => {
+                match serde_json::from_value::<SessionGoalControlRequest>(env.payload) {
+                    Ok(req) => self.handle_session_goal_control(corr_id, req).await,
+                    Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+                }
+            }
+            "session.entry.append" => {
+                match serde_json::from_value::<SessionEntryAppendRequest>(env.payload) {
+                    Ok(req) => self.handle_session_entry_append(corr_id, req).await,
+                    Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+                }
+            }
+            "session.diffs.read" => {
+                match serde_json::from_value::<SessionDiffsReadRequest>(env.payload) {
+                    Ok(req) => self.handle_session_diffs_read(corr_id, req).await,
+                    Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+                }
+            }
             "session.subscribe" => {
                 match serde_json::from_value::<SessionSubscribeRequest>(env.payload) {
                     Ok(req) => self.handle_session_subscribe(corr_id, req).await,
@@ -541,6 +683,12 @@ impl AcpdEngine {
                 Ok(req) => self.handle_prompt_cancel(corr_id, req).await,
                 Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
             },
+            "prompt.queue.control" => {
+                match serde_json::from_value::<PromptQueueControlRequest>(env.payload) {
+                    Ok(req) => self.handle_prompt_queue_control(corr_id, req).await,
+                    Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+                }
+            }
             "approval.decide" | "approval.decision" => {
                 match serde_json::from_value::<ApprovalDecideRequest>(env.payload) {
                     Ok(req) => self.handle_approval_decide(corr_id, req).await,
@@ -554,31 +702,50 @@ impl AcpdEngine {
                 }
             }
             "session.search" => match serde_json::from_value::<SessionSearchRequest>(env.payload) {
-                Ok(req) => match self
-                    .inner
-                    .store
-                    .search_fts(req.query.clone(), req.limit)
-                    .await
-                {
-                    Ok(hits) => {
-                        let result = SessionSearchResult {
-                            query: req.query,
-                            hits,
-                        };
-                        let mut reply = Envelope::new(
-                            new_msg_id(),
-                            "session.search.result",
-                            now_rfc3339(),
-                            serde_json::to_value(result).unwrap_or_else(|_| json!({})),
-                        );
-                        reply.node_id = Some(self.inner.config.node_id.clone());
-                        reply.correlation_id = Some(corr_id);
-                        self.emit(reply);
-                    }
-                    Err(err) => self.emit_error(corr_id, "search_error", err.to_string()),
-                },
+                Ok(req) => self.handle_session_search_in_memory(corr_id, req).await,
                 Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
             },
+            "providers.upsert" => {
+                match serde_json::from_value::<ProviderUpsertRequest>(env.payload) {
+                    Ok(req) => self.handle_provider_upsert(corr_id, req).await,
+                    Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+                }
+            }
+            "providers.remove" => {
+                match serde_json::from_value::<ProviderRemoveRequest>(env.payload) {
+                    Ok(req) => self.handle_provider_remove(corr_id, req).await,
+                    Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+                }
+            }
+            "provider.probe" => match serde_json::from_value::<ProviderProbeRequest>(env.payload) {
+                Ok(req) => {
+                    let engine = self.clone();
+                    tokio::spawn(async move {
+                        engine.handle_provider_probe(corr_id, req).await;
+                    });
+                }
+                Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+            },
+            "provider.auth" => match serde_json::from_value::<ProviderAuthRequest>(env.payload) {
+                Ok(req) => {
+                    let engine = self.clone();
+                    tokio::spawn(async move {
+                        engine.handle_provider_auth(corr_id, req).await;
+                    });
+                }
+                Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+            },
+            "provider.logout" => {
+                match serde_json::from_value::<ProviderLogoutRequest>(env.payload) {
+                    Ok(req) => {
+                        let engine = self.clone();
+                        tokio::spawn(async move {
+                            engine.handle_provider_logout(corr_id, req).await;
+                        });
+                    }
+                    Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
+                }
+            }
             "session.shell" | "shell.highlight" | "shell.complete" | "node.skills.list"
             | "node.file.read" | "node.file.write" | "node.mcp.call" => {
                 self.emit_error(
@@ -600,7 +767,7 @@ impl AcpdEngine {
         }
     }
 
-    /// Cleanly terminates all running child agent subprocesses and closes SQLite WAL handles.
+    /// Cleanly terminates all running child agent subprocesses.
     pub async fn shutdown(&self) {
         let mut sessions = self.inner.sessions.lock().await;
         for sess in sessions.values_mut() {
@@ -611,16 +778,20 @@ impl AcpdEngine {
                 }
             }
         }
-        drop(sessions);
-        self.inner.store.shutdown().await;
     }
 
     async fn handle_session_create(&self, corr_id: String, req: SessionCreateRequest) {
+        let default_agent = {
+            let manifests = self.inner.manifests.lock().await;
+            manifests
+                .first()
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| "agy".to_string())
+        };
         let agent_id = req
             .agent_id
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| self.inner.manifests.first().map(|m| m.id.clone()))
-            .unwrap_or_else(|| "agy".to_string());
+            .unwrap_or(default_agent);
         let workspace_path = req.workspace_path.unwrap_or_default();
         if req.create_folder_if_missing && !workspace_path.trim().is_empty() {
             let _ = std::fs::create_dir_all(&workspace_path);
@@ -629,10 +800,13 @@ impl AcpdEngine {
             .title
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "New Session".to_string());
-        let session_id = format!("sess_{}", Uuid::new_v4().simple());
+        let session_id = req
+            .session_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("sess_{}", Uuid::new_v4().simple()));
         let now = now_rfc3339();
 
-        let state = SessionState::new(
+        let mut state = SessionState::new(
             session_id.clone(),
             Some(self.inner.config.node_id.clone()),
             req.project_id,
@@ -641,28 +815,27 @@ impl AcpdEngine {
             title,
             &now,
         );
-        let header = state.header.clone();
-
-        if let Err(err) = self.inner.store.save_session(state.clone()).await {
-            self.emit_error(corr_id, "database_error", err.to_string());
-            return;
+        if !req.config_options.is_empty() {
+            state.config_options = req.config_options;
+            state.refresh_header_config_fields();
         }
+        if !req.available_commands.is_empty() {
+            state.available_commands = req.available_commands;
+        }
+        let header = state.header.clone();
 
         {
             let mut map = self.inner.sessions.lock().await;
             map.insert(
                 session_id,
-                ManagedSession {
+                ManagedSession::new(
                     state,
-                    live: None,
-                    coalescer: DeltaCoalescer::new(self.inner.config.coalesce_window_ms),
-                    delta_ring: DeltaRingBuffer::default(),
-                    idempotency: IdempotencyWindow::default(),
-                    queued_prompts: VecDeque::new(),
-                    pending_handoff_context: None,
-                    replaying_load: false,
-                    subscribers: 0,
-                },
+                    self.inner.config.coalesce_window_ms,
+                    req.mcp_servers,
+                    req.system_prompt,
+                    req.env_overrides,
+                    req.bypass_permissions,
+                ),
             );
         }
 
@@ -670,9 +843,511 @@ impl AcpdEngine {
         self.emit(self.build_node_inventory_envelope().await);
     }
 
+    async fn handle_session_hydrate(&self, corr_id: String, req: SessionHydrateRequest) {
+        let now = now_rfc3339();
+        let title = if !req.title.trim().is_empty() {
+            req.title.clone()
+        } else {
+            req.custom_title
+                .clone()
+                .unwrap_or_else(|| "Session".to_string())
+        };
+        let mut state = SessionState::new(
+            req.session_id.clone(),
+            Some(self.inner.config.node_id.clone()),
+            req.project_id,
+            req.workspace_path,
+            req.agent_id.clone(),
+            title,
+            req.created_at.as_deref().unwrap_or(&now),
+        );
+        state.header.custom_title = req.custom_title;
+        state.header.pinned = req.pinned;
+        state.header.is_cold_restored = true;
+        state.header.parent_session_id = req.parent_session_id;
+        if !req.participating_agent_ids.is_empty() {
+            state.header.participating_agent_ids = req.participating_agent_ids;
+        }
+        if let Some(updated) = req.updated_at {
+            state.header.updated_at = Some(updated);
+        }
+        state.entries = req.entries;
+        state.plan = req.plan;
+        state.config_options = req.config_options;
+        state.refresh_header_config_fields();
+        state.available_commands = req.available_commands;
+        state.seq = req.initial_seq;
+        state.sync_entry_counter_from_hydrated();
+
+        let mut managed = ManagedSession::new(
+            state,
+            self.inner.config.coalesce_window_ms,
+            req.mcp_servers,
+            req.system_prompt,
+            req.env_overrides,
+            req.bypass_permissions,
+        );
+        managed.provider_affinities = req.provider_affinities;
+        managed.pending_handoff_context = req.handoff_summary;
+        managed.queued_prompts = req
+            .queued_prompts
+            .into_iter()
+            .map(QueuedPrompt::from_record)
+            .collect();
+        managed.state.header.queued_prompt_count = managed.queued_prompts.len() as u32;
+        let header = managed.state.header.clone();
+
+        {
+            let mut map = self.inner.sessions.lock().await;
+            if let Some(mut old) = map.remove(&req.session_id) {
+                if let Some(mut live) = old.live.take() {
+                    live.client.close().await;
+                    if let Some(mut child) = live.child.take() {
+                        child.kill_tree().await;
+                    }
+                }
+            }
+            map.insert(req.session_id, managed);
+        }
+
+        self.emit_ack(corr_id, Some("session_hydrated".to_string()), Some(header));
+    }
+
+    async fn handle_session_update(&self, corr_id: String, req: SessionUpdateRequest) {
+        let mut disconnect_live: Option<LiveAgentHandle> = None;
+        let header = {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            let mut ops = Vec::new();
+            if let Some(title) = req.title {
+                let trimmed = title.trim().to_string();
+                if !trimmed.is_empty() {
+                    sess.state.header.custom_title = Some(trimmed.clone());
+                    sess.state.header.title = trimmed.clone();
+                    ops.push(TranscriptDeltaOp::TitleUpdate { title: trimmed });
+                }
+            }
+            if let Some(pinned) = req.pinned {
+                sess.state.header.pinned = pinned;
+            }
+            if let Some(ws) = req.workspace_path {
+                if sess.state.header.workspace_path != ws {
+                    sess.state.header.workspace_path = ws.clone();
+                    sess.state.header.has_workspace = !ws.trim().is_empty();
+                    disconnect_live = sess.live.take();
+                    sess.state.header.is_connected = false;
+                }
+            }
+            if let Some(mcp) = req.mcp_servers {
+                if sess.mcp_servers != mcp {
+                    sess.mcp_servers = mcp;
+                    if disconnect_live.is_none() {
+                        disconnect_live = sess.live.take();
+                        sess.state.header.is_connected = false;
+                    }
+                }
+            }
+            if let Some(sp) = req.system_prompt {
+                if sess.system_prompt.as_ref() != Some(&sp) {
+                    sess.system_prompt = if sp.is_null() { None } else { Some(sp) };
+                    if disconnect_live.is_none() {
+                        disconnect_live = sess.live.take();
+                        sess.state.header.is_connected = false;
+                    }
+                }
+            }
+            if let Some(env_ov) = req.env_overrides {
+                if sess.env_overrides != env_ov {
+                    sess.env_overrides = env_ov;
+                    if disconnect_live.is_none() {
+                        disconnect_live = sess.live.take();
+                        sess.state.header.is_connected = false;
+                    }
+                }
+            }
+            if let Some(bypass) = req.bypass_permissions {
+                sess.bypass_permissions = bypass;
+            }
+            sess.state.header.updated_at = Some(now_rfc3339());
+            self.push_ops_and_maybe_flush(sess, ops);
+            sess.state.header.clone()
+        };
+
+        if let Some(mut live) = disconnect_live {
+            live.client.close().await;
+            if let Some(mut child) = live.child.take() {
+                child.kill_tree().await;
+            }
+        }
+
+        self.emit_ack(corr_id, Some("session_updated".to_string()), Some(header));
+        self.emit(self.build_node_inventory_envelope().await);
+    }
+
+    async fn handle_session_delete(&self, corr_id: String, req: SessionIdRequest) {
+        let removed = { self.inner.sessions.lock().await.remove(&req.session_id) };
+        if let Some(mut sess) = removed {
+            if let Some(mut live) = sess.live.take() {
+                live.client.close().await;
+                if let Some(mut child) = live.child.take() {
+                    child.kill_tree().await;
+                }
+            }
+            self.inner
+                .approvals
+                .lock()
+                .await
+                .retain(|_, a| a.event.session_id != req.session_id);
+        }
+        self.emit_ack(corr_id, Some("session_deleted".to_string()), None);
+        self.emit(self.build_node_inventory_envelope().await);
+    }
+
+    async fn handle_session_disconnect(&self, corr_id: String, req: SessionIdRequest) {
+        let live_opt = {
+            let mut map = self.inner.sessions.lock().await;
+            if let Some(sess) = map.get_mut(&req.session_id) {
+                sess.state.header.is_connected = false;
+                sess.state.acp_session_id = None;
+                sess.live.take()
+            } else {
+                None
+            }
+        };
+        if let Some(mut live) = live_opt {
+            live.client.close().await;
+            if let Some(mut child) = live.child.take() {
+                child.kill_tree().await;
+            }
+        }
+        self.emit_ack(corr_id, Some("session_disconnected".to_string()), None);
+    }
+
+    async fn handle_session_fork(&self, corr_id: String, req: SessionForkRequest) {
+        let (ws, proj, default_agent, source_summary, inherited_mcp, inherited_sp, inherited_env) = {
+            let map = self.inner.sessions.lock().await;
+            match map.get(&req.source_session_id) {
+                Some(src) => (
+                    src.state.header.workspace_path.clone(),
+                    src.state.header.project_id.clone(),
+                    src.state.header.agent_id.clone(),
+                    build_handoff_summary(&src.state.entries),
+                    src.mcp_servers.clone(),
+                    src.system_prompt.clone(),
+                    src.env_overrides.clone(),
+                ),
+                None => {
+                    self.emit_error(
+                        corr_id,
+                        "session_not_found",
+                        format!("source session \"{}\" not found", req.source_session_id),
+                    );
+                    return;
+                }
+            }
+        };
+
+        let new_id = req
+            .session_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("sess_{}", Uuid::new_v4().simple()));
+        let agent_id = req
+            .agent_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(default_agent);
+        let title = req
+            .title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Forked Session".to_string());
+        let now = now_rfc3339();
+        let mut state = SessionState::new(
+            new_id.clone(),
+            Some(self.inner.config.node_id.clone()),
+            req.project_id.or(proj),
+            req.workspace_path.unwrap_or(ws),
+            agent_id,
+            title,
+            &now,
+        );
+        state.header.parent_session_id = Some(req.source_session_id);
+        let header = state.header.clone();
+
+        let mut managed = ManagedSession::new(
+            state,
+            self.inner.config.coalesce_window_ms,
+            if req.mcp_servers.is_empty() {
+                inherited_mcp
+            } else {
+                req.mcp_servers
+            },
+            req.system_prompt.or(inherited_sp),
+            if req.env_overrides.is_empty() {
+                inherited_env
+            } else {
+                req.env_overrides
+            },
+            false,
+        );
+        managed.pending_handoff_context = req.handoff_summary.or(source_summary);
+
+        self.inner.sessions.lock().await.insert(new_id, managed);
+        self.emit_ack(corr_id, Some("session_forked".to_string()), Some(header));
+        self.emit(self.build_node_inventory_envelope().await);
+    }
+
+    async fn handle_session_switch_provider(
+        &self,
+        corr_id: String,
+        req: SessionSwitchProviderRequest,
+    ) {
+        let (header, old_live) = {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            let from_agent_id = sess.state.header.agent_id.clone();
+            if from_agent_id == req.target_agent_id {
+                let h = sess.state.header.clone();
+                drop(map);
+                self.emit_ack(corr_id, Some("provider_unchanged".to_string()), Some(h));
+                return;
+            }
+            let old_live = sess.live.take();
+            sess.state.header.is_connected = false;
+            sess.state.acp_session_id = None;
+            sess.state.header.agent_id = req.target_agent_id.clone();
+            if !sess
+                .state
+                .header
+                .participating_agent_ids
+                .contains(&req.target_agent_id)
+            {
+                sess.state
+                    .header
+                    .participating_agent_ids
+                    .push(req.target_agent_id.clone());
+            }
+            if let Some(mcp) = req.mcp_servers {
+                sess.mcp_servers = mcp;
+            }
+            if let Some(sp) = req.system_prompt {
+                sess.system_prompt = if sp.is_null() { None } else { Some(sp) };
+            }
+            if let Some(env_ov) = req.env_overrides {
+                sess.env_overrides = env_ov;
+            }
+
+            let now = now_rfc3339();
+            let entry_id = sess.state.next_entry_id("handoff");
+            let handoff_entry = TranscriptEntry::ProviderHandoff {
+                id: entry_id,
+                timestamp: now.clone(),
+                from_agent_id,
+                to_agent_id: req.target_agent_id.clone(),
+                to_agent_name: req
+                    .target_agent_name
+                    .unwrap_or_else(|| req.target_agent_id.clone()),
+                to_model_label: req.target_model_label,
+                summary_note: req.summary_note,
+            };
+            let mut ops = sess
+                .state
+                .append_or_upsert_entry(handoff_entry, false, &now);
+            ops.push(sess.affinities_replace_op());
+            self.push_ops_and_maybe_flush(sess, ops);
+            (sess.state.header.clone(), old_live)
+        };
+
+        if let Some(mut live) = old_live {
+            live.client.close().await;
+            if let Some(mut child) = live.child.take() {
+                child.kill_tree().await;
+            }
+        }
+
+        self.emit_ack(corr_id, Some("provider_switched".to_string()), Some(header));
+        self.emit(self.build_node_inventory_envelope().await);
+    }
+
+    async fn handle_session_goal_control(&self, corr_id: String, req: SessionGoalControlRequest) {
+        let (client_opt, acp_sid_opt) = {
+            let map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            (
+                sess.live.as_ref().map(|l| l.client.clone()),
+                sess.state.acp_session_id.clone(),
+            )
+        };
+
+        if let (Some(client), Some(acp_sid)) = (client_opt, acp_sid_opt) {
+            match client
+                .control_goal(
+                    &acp_sid,
+                    &req.action,
+                    req.objective.as_deref(),
+                    req.token_budget,
+                )
+                .await
+            {
+                Ok(res) => {
+                    let mut map = self.inner.sessions.lock().await;
+                    if let Some(sess) = map.get_mut(&req.session_id) {
+                        if let Some(snap) = res.snapshot {
+                            sess.state.goal = Some(snap.clone());
+                            self.push_ops_and_maybe_flush(
+                                sess,
+                                vec![TranscriptDeltaOp::GoalUpdate { goal: Some(snap) }],
+                            );
+                        } else if req.action == "clear" {
+                            sess.state.goal = None;
+                            self.push_ops_and_maybe_flush(
+                                sess,
+                                vec![TranscriptDeltaOp::GoalUpdate { goal: None }],
+                            );
+                        }
+                    }
+                    self.emit_ack(corr_id, Some("goal_updated".to_string()), None);
+                }
+                Err(err) => self.emit_error(corr_id, "goal_control_failed", err.to_string()),
+            }
+        } else {
+            // Cold session: allow clearing goal locally cleanly.
+            if req.action == "clear" {
+                let mut map = self.inner.sessions.lock().await;
+                if let Some(sess) = map.get_mut(&req.session_id) {
+                    sess.state.goal = None;
+                    self.push_ops_and_maybe_flush(
+                        sess,
+                        vec![TranscriptDeltaOp::GoalUpdate { goal: None }],
+                    );
+                }
+                self.emit_ack(corr_id, Some("goal_cleared".to_string()), None);
+            } else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_connected",
+                    "session must be connected to control autonomous goals".to_string(),
+                );
+            }
+        }
+    }
+
+    async fn handle_session_entry_append(&self, corr_id: String, req: SessionEntryAppendRequest) {
+        let now = now_rfc3339();
+        let entry_id = entry_id_of(&req.entry).to_string();
+        let mut map = self.inner.sessions.lock().await;
+        let Some(sess) = map.get_mut(&req.session_id) else {
+            self.emit_error(
+                corr_id,
+                "session_not_found",
+                format!("session \"{}\" not found", req.session_id),
+            );
+            return;
+        };
+        let ops = sess
+            .state
+            .append_or_upsert_entry(req.entry, req.upsert, &now);
+        self.push_ops_and_maybe_flush(sess, ops);
+        drop(map);
+
+        let mut extra = BTreeMap::new();
+        extra.insert("sessionId".to_string(), json!(req.session_id));
+        extra.insert("entryId".to_string(), json!(entry_id));
+        self.emit_ack_extra(corr_id, Some("entry_appended".to_string()), None, extra);
+    }
+
+    async fn handle_session_diffs_read(&self, corr_id: String, req: SessionDiffsReadRequest) {
+        let diffs = {
+            let map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            sess.state.collect_diffs(req.path.as_deref())
+        };
+        let result = SessionDiffsResult {
+            session_id: req.session_id,
+            diffs,
+        };
+        let mut reply = Envelope::new(
+            new_msg_id(),
+            "session.diffs.result",
+            now_rfc3339(),
+            serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+        );
+        reply.node_id = Some(self.inner.config.node_id.clone());
+        reply.correlation_id = Some(corr_id);
+        self.emit(reply);
+    }
+
+    async fn handle_session_search_in_memory(&self, corr_id: String, req: SessionSearchRequest) {
+        let query_lower = req.query.trim().to_lowercase();
+        let mut hits = Vec::new();
+        if !query_lower.is_empty() {
+            let map = self.inner.sessions.lock().await;
+            'outer: for (sid, sess) in map.iter() {
+                for entry in &sess.state.entries {
+                    let body = entry_searchable_text(entry);
+                    if let Some(pos) = body.to_lowercase().find(&query_lower) {
+                        let start = body
+                            .char_indices()
+                            .map(|(i, _)| i)
+                            .rfind(|&i| i <= pos.saturating_sub(32))
+                            .unwrap_or(0);
+                        let snippet = truncate_chars(&body[start..], 160);
+                        hits.push(SessionSearchHit {
+                            session_id: sid.clone(),
+                            entry_id: entry_id_of(entry).to_string(),
+                            snippet,
+                        });
+                        if hits.len() >= req.limit {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        let result = SessionSearchResult {
+            query: req.query,
+            hits,
+        };
+        let mut reply = Envelope::new(
+            new_msg_id(),
+            "session.search.result",
+            now_rfc3339(),
+            serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+        );
+        reply.node_id = Some(self.inner.config.node_id.clone());
+        reply.correlation_id = Some(corr_id);
+        self.emit(reply);
+    }
+
     async fn handle_session_subscribe(&self, corr_id: String, req: SessionSubscribeRequest) {
         enum SubReply {
-            UpToDate,
+            UpToDate { seq: u64 },
             Replay(Vec<crate::hub::SessionDelta>),
             Snapshot(Box<SessionSnapshotEvent>),
         }
@@ -691,7 +1366,9 @@ impl AcpdEngine {
 
             if let Some(from_seq) = req.from_seq {
                 match sess.delta_ring.replay_since(from_seq) {
-                    ReplayDecision::UpToDate if from_seq == sess.state.seq => SubReply::UpToDate,
+                    ReplayDecision::UpToDate if from_seq == sess.state.seq => SubReply::UpToDate {
+                        seq: sess.state.seq,
+                    },
                     ReplayDecision::Deltas(missed) => SubReply::Replay(missed),
                     ReplayDecision::UpToDate | ReplayDecision::NeedSnapshot => {
                         let pending = self.pending_approvals_for(&req.session_id).await;
@@ -705,11 +1382,17 @@ impl AcpdEngine {
         };
 
         match reply {
-            SubReply::UpToDate => {
-                self.emit_ack(corr_id, Some("up_to_date".to_string()), None);
+            SubReply::UpToDate { seq } => {
+                let mut extra = BTreeMap::new();
+                extra.insert("sessionId".to_string(), json!(req.session_id));
+                extra.insert("seq".to_string(), json!(seq));
+                self.emit_ack_extra(corr_id, Some("up_to_date".to_string()), None, extra);
             }
             SubReply::Replay(deltas) => {
-                self.emit_ack(corr_id, Some("replayed".to_string()), None);
+                let mut extra = BTreeMap::new();
+                extra.insert("sessionId".to_string(), json!(req.session_id));
+                extra.insert("count".to_string(), json!(deltas.len()));
+                self.emit_ack_extra(corr_id, Some("replayed".to_string()), None, extra);
                 for delta in deltas {
                     self.emit_delta(delta);
                 }
@@ -740,9 +1423,29 @@ impl AcpdEngine {
     }
 
     async fn handle_session_config_set(&self, corr_id: String, req: SessionConfigSetRequest) {
+        // Intercept Polyglot's universal bypass-permissions virtual mode cleanly.
+        if req.config_id == "mode" && req.value == BYPASS_PERMISSIONS_MODE_ID {
+            let header = {
+                let mut map = self.inner.sessions.lock().await;
+                let Some(sess) = map.get_mut(&req.session_id) else {
+                    self.emit_error(
+                        corr_id,
+                        "session_not_found",
+                        format!("session \"{}\" not found", req.session_id),
+                    );
+                    return;
+                };
+                sess.bypass_permissions = true;
+                sess.state.header.current_mode_id = Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
+                sess.state.header.clone()
+            };
+            self.emit_ack(corr_id, Some("config_updated".to_string()), Some(header));
+            return;
+        }
+
         let (live_client, acp_sid) = {
-            let map = self.inner.sessions.lock().await;
-            let Some(sess) = map.get(&req.session_id) else {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(&req.session_id) else {
                 self.emit_error(
                     corr_id,
                     "session_not_found",
@@ -750,6 +1453,9 @@ impl AcpdEngine {
                 );
                 return;
             };
+            if req.config_id == "mode" {
+                sess.bypass_permissions = false;
+            }
             (
                 sess.live.as_ref().map(|l| l.client.clone()),
                 sess.state.acp_session_id.clone(),
@@ -772,12 +1478,23 @@ impl AcpdEngine {
                             &now,
                         );
                         self.push_ops_and_maybe_flush(sess, ops);
-                        let state_clone = sess.state.clone();
                         let header = sess.state.header.clone();
                         drop(map);
-                        let _ = self.inner.store.save_session(state_clone).await;
                         self.emit_ack(corr_id, Some("config_updated".to_string()), Some(header));
                         self.emit(self.build_node_inventory_envelope().await);
+                        return;
+                    }
+                }
+                Err(err) if err.is_method_not_found() => {
+                    let legacy = if req.config_id == "model" {
+                        client.set_model(&acp_sid, &req.value).await
+                    } else if req.config_id == "mode" {
+                        client.set_mode(&acp_sid, &req.value).await
+                    } else {
+                        Err(err)
+                    };
+                    if let Err(lerr) = legacy {
+                        self.emit_error(corr_id, "config_update_failed", lerr.to_string());
                         return;
                     }
                 }
@@ -788,7 +1505,7 @@ impl AcpdEngine {
             }
         }
 
-        // Cold session fallback: record selected value locally and persist.
+        // Update local config choice cleanly (cold session or legacy set_model/set_mode).
         let mut map = self.inner.sessions.lock().await;
         if let Some(sess) = map.get_mut(&req.session_id) {
             for opt in &mut sess.state.config_options {
@@ -796,20 +1513,26 @@ impl AcpdEngine {
                     opt.current_value = req.value.clone();
                 }
             }
+            sess.state.refresh_header_config_fields();
             if req.config_id == "model" {
                 sess.state.header.current_model_id = Some(req.value.clone());
             } else if req.config_id == "mode" {
                 sess.state.header.current_mode_id = Some(req.value.clone());
             }
+            let ops = vec![TranscriptDeltaOp::ConfigOptionsReplace {
+                config_options: sess.state.config_options.clone(),
+            }];
+            self.push_ops_and_maybe_flush(sess, ops);
             let header = sess.state.header.clone();
-            let state_clone = sess.state.clone();
             drop(map);
-            let _ = self.inner.store.save_session(state_clone).await;
             self.emit_ack(corr_id, Some("config_updated".to_string()), Some(header));
         }
     }
 
     async fn handle_prompt_send(&self, corr_id: String, req: PromptSendRequest) {
+        let cmid = req.client_message_id.clone();
+        let mut disconnect_live: Option<LiveAgentHandle> = None;
+
         let is_running = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
@@ -820,12 +1543,48 @@ impl AcpdEngine {
                 );
                 return;
             };
-            if let Some(cmid) = req.client_message_id.as_deref() {
-                if !sess.idempotency.check_and_record(cmid) {
+            if let Some(id) = cmid.as_deref() {
+                if !sess.idempotency.check_and_record(id) {
                     drop(map);
-                    self.emit_ack(corr_id, Some("duplicate_ignored".to_string()), None);
+                    let mut extra = BTreeMap::new();
+                    extra.insert("clientMessageId".to_string(), json!(id));
+                    self.emit_ack_extra(
+                        corr_id,
+                        Some("duplicate_ignored".to_string()),
+                        None,
+                        extra,
+                    );
                     return;
                 }
+            }
+            // Apply optional per-turn runtime overrides cleanly.
+            if let Some(mcp) = req.mcp_servers {
+                if sess.mcp_servers != mcp {
+                    sess.mcp_servers = mcp;
+                    if !matches!(
+                        sess.state.header.status,
+                        SessionStatus::Running
+                            | SessionStatus::Connecting
+                            | SessionStatus::NeedsPermission
+                    ) {
+                        disconnect_live = sess.live.take();
+                        sess.state.header.is_connected = false;
+                    }
+                }
+            }
+            if let Some(sp) = req.system_prompt {
+                let normalized = if sp.is_null() { None } else { Some(sp) };
+                if sess.system_prompt != normalized {
+                    sess.system_prompt = normalized;
+                }
+            }
+            if let Some(env_ov) = req.env_overrides {
+                if sess.env_overrides != env_ov {
+                    sess.env_overrides = env_ov;
+                }
+            }
+            if let Some(bypass) = req.bypass_permissions {
+                sess.bypass_permissions = bypass;
             }
             matches!(
                 sess.state.header.status,
@@ -833,61 +1592,103 @@ impl AcpdEngine {
             )
         };
 
+        if let Some(mut live) = disconnect_live {
+            live.client.close().await;
+            if let Some(mut child) = live.child.take() {
+                child.kill_tree().await;
+            }
+        }
+
+        let item = QueuedPrompt {
+            id: format!("q_{}", Uuid::new_v4().simple()),
+            prompt: req.prompt,
+            blocks: req.blocks,
+            attachments: req.attachments,
+            invoked_skill_label: req.invoked_skill_label,
+            compat_notice: req.compat_notice,
+            workflow_mode_name: req.workflow_mode_name,
+            sender_device_name: req.sender_device_name,
+            source_session_id: None,
+            source_session_title: None,
+            delegation_depth: None,
+            created_at: now_rfc3339(),
+        };
+
         if is_running {
             match req.dispatch_mode {
                 PromptDispatchMode::Steer => {
-                    let (client_opt, acp_sid_opt, steer_method) = {
+                    let (client_opt, acp_sid_opt, agent_id) = {
                         let map = self.inner.sessions.lock().await;
                         let sess = map.get(&req.session_id).unwrap();
-                        let method = self
-                            .find_manifest(&sess.state.header.agent_id)
-                            .map(|m| m.extensions.default_steer_method.clone())
-                            .unwrap_or_else(|| "session/steer".to_string());
                         (
                             sess.live.as_ref().map(|l| l.client.clone()),
                             sess.state.acp_session_id.clone(),
-                            method,
+                            sess.state.header.agent_id.clone(),
                         )
                     };
+                    let steer_method = self
+                        .find_manifest(&agent_id)
+                        .await
+                        .map(|m| m.extensions.default_steer_method.clone())
+                        .unwrap_or_else(|| "session/steer".to_string());
+
                     if let (Some(client), Some(acp_sid)) = (client_opt, acp_sid_opt) {
-                        let blocks = vec![ContentBlock::Text {
-                            text: req.prompt.clone(),
-                        }];
+                        let blocks = if item.blocks.is_empty() {
+                            vec![ContentBlock::Text {
+                                text: item.prompt.clone(),
+                            }]
+                        } else {
+                            item.blocks.clone()
+                        };
                         match client.steer_prompt(&acp_sid, blocks, &steer_method).await {
                             Ok(true) => {
                                 let mut map = self.inner.sessions.lock().await;
                                 if let Some(sess) = map.get_mut(&req.session_id) {
-                                    let ops = sess.state.apply_user_prompt(
-                                        req.prompt,
+                                    let ops = sess.state.apply_user_prompt_rich(
+                                        item.prompt,
                                         &now_rfc3339(),
                                         true,
+                                        item.attachments,
+                                        item.invoked_skill_label,
+                                        item.compat_notice,
                                         None,
                                         None,
                                         None,
+                                        item.sender_device_name,
                                     );
                                     self.push_ops_and_maybe_flush(sess, ops);
                                 }
-                                self.emit_ack(corr_id, Some("steered".to_string()), None);
+                                let mut extra = BTreeMap::new();
+                                if let Some(id) = cmid {
+                                    extra.insert("clientMessageId".to_string(), json!(id));
+                                }
+                                self.emit_ack_extra(
+                                    corr_id,
+                                    Some("steered".to_string()),
+                                    None,
+                                    extra,
+                                );
                                 return;
                             }
                             Ok(false) => {
-                                // Universal fallback: cancel current turn & push to front of FIFO queue.
                                 let _ = client.cancel(&acp_sid).await;
                                 let mut map = self.inner.sessions.lock().await;
                                 if let Some(sess) = map.get_mut(&req.session_id) {
-                                    sess.queued_prompts.push_front(QueuedPrompt {
-                                        prompt: req.prompt,
-                                        source_session_id: None,
-                                        source_session_title: None,
-                                        delegation_depth: None,
-                                    });
+                                    sess.queued_prompts.push_front(item);
                                     sess.state.header.queued_prompt_count =
                                         sess.queued_prompts.len() as u32;
+                                    let qop = sess.queue_replace_op();
+                                    self.push_ops_and_maybe_flush(sess, vec![qop]);
                                 }
-                                self.emit_ack(
+                                let mut extra = BTreeMap::new();
+                                if let Some(id) = cmid {
+                                    extra.insert("clientMessageId".to_string(), json!(id));
+                                }
+                                self.emit_ack_extra(
                                     corr_id,
                                     Some("steer_fallback_queued".to_string()),
                                     None,
+                                    extra,
                                 );
                                 return;
                             }
@@ -901,39 +1702,49 @@ impl AcpdEngine {
                 PromptDispatchMode::Enqueue | PromptDispatchMode::Normal => {
                     let mut map = self.inner.sessions.lock().await;
                     if let Some(sess) = map.get_mut(&req.session_id) {
-                        sess.queued_prompts.push_back(QueuedPrompt {
-                            prompt: req.prompt,
-                            source_session_id: None,
-                            source_session_title: None,
-                            delegation_depth: None,
-                        });
+                        sess.queued_prompts.push_back(item);
                         sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
+                        let qop = sess.queue_replace_op();
+                        self.push_ops_and_maybe_flush(sess, vec![qop]);
                     }
-                    self.emit_ack(corr_id, Some("queued".to_string()), None);
+                    let mut extra = BTreeMap::new();
+                    if let Some(id) = cmid {
+                        extra.insert("clientMessageId".to_string(), json!(id));
+                    }
+                    self.emit_ack_extra(corr_id, Some("queued".to_string()), None, extra);
                     return;
                 }
             }
         }
 
-        self.emit_ack(corr_id, Some("accepted".to_string()), None);
+        let mut extra = BTreeMap::new();
+        if let Some(id) = cmid {
+            extra.insert("clientMessageId".to_string(), json!(id));
+        }
+        self.emit_ack_extra(corr_id, Some("accepted".to_string()), None, extra);
         let engine = self.clone();
         let session_id = req.session_id;
-        let prompt = req.prompt;
         tokio::spawn(async move {
-            engine
-                .run_prompt_turn(session_id, prompt, None, None, None)
-                .await;
+            engine.run_prompt_turn(session_id, item).await;
         });
     }
 
     async fn handle_prompt_cancel(&self, corr_id: String, req: PromptCancelRequest) {
         let (client_opt, acp_sid_opt) = {
-            let map = self.inner.sessions.lock().await;
-            match map.get(&req.session_id) {
-                Some(sess) => (
-                    sess.live.as_ref().map(|l| l.client.clone()),
-                    sess.state.acp_session_id.clone(),
-                ),
+            let mut map = self.inner.sessions.lock().await;
+            match map.get_mut(&req.session_id) {
+                Some(sess) => {
+                    if !sess.queued_prompts.is_empty() {
+                        sess.is_queue_paused = true;
+                        sess.queue_pause_reason = Some("cancelled".to_string());
+                        let qop = sess.queue_replace_op();
+                        self.push_ops_and_maybe_flush(sess, vec![qop]);
+                    }
+                    (
+                        sess.live.as_ref().map(|l| l.client.clone()),
+                        sess.state.acp_session_id.clone(),
+                    )
+                }
                 None => (None, None),
             }
         };
@@ -941,6 +1752,139 @@ impl AcpdEngine {
             let _ = client.cancel(&acp_sid).await;
         }
         self.emit_ack(corr_id, Some("cancel_sent".to_string()), None);
+    }
+
+    async fn handle_prompt_queue_control(&self, corr_id: String, req: PromptQueueControlRequest) {
+        let mut drain_now: Option<QueuedPrompt> = None;
+        {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            match req.action.as_str() {
+                "update" => {
+                    if let Some(target_id) = req.item_id.as_deref() {
+                        if let Some(item) =
+                            sess.queued_prompts.iter_mut().find(|q| q.id == target_id)
+                        {
+                            if let Some(b) = req.blocks {
+                                item.blocks = b;
+                            } else if let Some(t) = req.text.as_ref() {
+                                if item
+                                    .blocks
+                                    .iter()
+                                    .all(|blk| matches!(blk, ContentBlock::Text { .. }))
+                                {
+                                    item.blocks = vec![ContentBlock::Text { text: t.clone() }];
+                                } else if let Some(ContentBlock::Text { text }) = item
+                                    .blocks
+                                    .iter_mut()
+                                    .find(|blk| matches!(blk, ContentBlock::Text { .. }))
+                                {
+                                    *text = t.clone();
+                                }
+                            }
+                            if let Some(t) = req.text {
+                                item.prompt = t;
+                            }
+                            if req.workflow_mode_name.is_some() {
+                                item.workflow_mode_name = req.workflow_mode_name;
+                            }
+                        }
+                    }
+                }
+                "remove" => {
+                    if let Some(target_id) = req.item_id.as_deref() {
+                        sess.queued_prompts.retain(|q| q.id != target_id);
+                    }
+                    if sess.queued_prompts.is_empty() {
+                        sess.is_queue_paused = false;
+                        sess.queue_pause_reason = None;
+                    }
+                }
+                "reorder" => {
+                    if let (Some(old_i), Some(new_i)) = (req.old_index, req.new_index) {
+                        let len = sess.queued_prompts.len();
+                        if old_i < len && new_i < len && old_i != new_i {
+                            if let Some(moved) = sess.queued_prompts.remove(old_i) {
+                                sess.queued_prompts.insert(new_i, moved);
+                            }
+                        }
+                    }
+                }
+                "clear" => {
+                    sess.queued_prompts.clear();
+                    sess.is_queue_paused = false;
+                    sess.queue_pause_reason = None;
+                }
+                "pause" => {
+                    if !sess.queued_prompts.is_empty() {
+                        sess.is_queue_paused = true;
+                        sess.queue_pause_reason =
+                            req.pause_reason.or_else(|| Some("manual".to_string()));
+                    }
+                }
+                "resume" => {
+                    sess.is_queue_paused = false;
+                    sess.queue_pause_reason = None;
+                    let idle = !matches!(
+                        sess.state.header.status,
+                        SessionStatus::Running
+                            | SessionStatus::Connecting
+                            | SessionStatus::NeedsPermission
+                    );
+                    if idle {
+                        drain_now = sess.queued_prompts.pop_front();
+                    }
+                }
+                "promote" => {
+                    if let Some(target_id) = req.item_id.as_deref() {
+                        if let Some(idx) =
+                            sess.queued_prompts.iter().position(|q| q.id == target_id)
+                        {
+                            if let Some(item) = sess.queued_prompts.remove(idx) {
+                                let idle = !matches!(
+                                    sess.state.header.status,
+                                    SessionStatus::Running
+                                        | SessionStatus::Connecting
+                                        | SessionStatus::NeedsPermission
+                                );
+                                if idle {
+                                    drain_now = Some(item);
+                                } else {
+                                    sess.queued_prompts.push_front(item);
+                                }
+                            }
+                        }
+                    }
+                }
+                other => {
+                    self.emit_error(
+                        corr_id,
+                        "invalid_queue_action",
+                        format!("unknown prompt.queue.control action \"{other}\""),
+                    );
+                    return;
+                }
+            }
+            sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
+            let qop = sess.queue_replace_op();
+            self.push_ops_and_maybe_flush(sess, vec![qop]);
+        }
+
+        self.emit_ack(corr_id, Some("queue_updated".to_string()), None);
+        if let Some(item) = drain_now {
+            let engine = self.clone();
+            let sid = req.session_id;
+            tokio::spawn(async move {
+                engine.run_prompt_turn(sid, item).await;
+            });
+        }
     }
 
     async fn handle_approval_decide(&self, corr_id: String, req: ApprovalDecideRequest) {
@@ -1047,6 +1991,285 @@ impl AcpdEngine {
         self.emit(env);
     }
 
+    async fn handle_provider_upsert(&self, corr_id: String, req: ProviderUpsertRequest) {
+        let mut manifests = self.inner.manifests.lock().await;
+        if let Some(existing) = manifests.iter_mut().find(|m| m.id == req.id) {
+            existing.name = req.name;
+            existing.provider_kind = req.provider_kind;
+            existing.is_built_in = req.is_built_in;
+            existing.launch.command = req.command;
+            existing.launch.args = req.args;
+            existing.launch.env_templates = req.env;
+            if let Some(t) = req.connect_timeout_secs {
+                existing.launch.connect_timeout_secs = t;
+            }
+            if !req.fallback_search_paths.is_empty() {
+                if cfg!(windows) {
+                    existing.fallback_search_paths.windows = req.fallback_search_paths;
+                } else {
+                    existing.fallback_search_paths.unix = req.fallback_search_paths;
+                }
+            }
+        } else {
+            let mut fallbacks = PlatformSearchPaths::default();
+            if cfg!(windows) {
+                fallbacks.windows = req.fallback_search_paths;
+            } else {
+                fallbacks.unix = req.fallback_search_paths;
+            }
+            manifests.push(ProviderManifest {
+                schema_version: 1,
+                id: req.id,
+                name: req.name,
+                provider_kind: req.provider_kind,
+                is_built_in: req.is_built_in,
+                launch: LaunchConfig {
+                    command: req.command,
+                    args: req.args,
+                    env_templates: req.env,
+                    version_args: vec!["--version".to_string()],
+                    auth_check_args: Vec::new(),
+                    login_command_hint: None,
+                    connect_timeout_secs: req.connect_timeout_secs.unwrap_or(25),
+                    cold_start_connect_timeout_secs: None,
+                    custom_api_mode: None,
+                    prewarm: None,
+                },
+                fallback_search_paths: fallbacks,
+                capabilities: ProviderCapabilities::default(),
+                config_slots: ConfigSlotsConfig::default(),
+                extensions: ProviderExtensions::default(),
+                auth: ProviderAuthConfig::default(),
+            });
+        }
+        let refreshed = probe_agents(&manifests);
+        drop(manifests);
+        *self.inner.agents.lock().await = refreshed;
+
+        self.emit_ack(corr_id, Some("provider_upserted".to_string()), None);
+        self.emit(self.build_node_inventory_envelope().await);
+    }
+
+    async fn handle_provider_remove(&self, corr_id: String, req: ProviderRemoveRequest) {
+        let mut manifests = self.inner.manifests.lock().await;
+        manifests.retain(|m| m.id != req.provider_id);
+        let refreshed = probe_agents(&manifests);
+        drop(manifests);
+        *self.inner.agents.lock().await = refreshed;
+
+        self.emit_ack(corr_id, Some("provider_removed".to_string()), None);
+        self.emit(self.build_node_inventory_envelope().await);
+    }
+
+    async fn handle_provider_probe(&self, corr_id: String, req: ProviderProbeRequest) {
+        let Some(manifest) = self.find_manifest(&req.provider_id).await else {
+            self.emit_error(
+                corr_id,
+                "provider_not_found",
+                format!("provider \"{}\" not found", req.provider_id),
+            );
+            return;
+        };
+        let cwd = req.working_directory.unwrap_or_default();
+        let connected = match self
+            .inner
+            .transport_factory
+            .connect(&manifest, &cwd, &req.env_overrides)
+            .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                self.emit_error(corr_id, "provider_probe_failed", err.to_string());
+                return;
+            }
+        };
+        let mut child = connected.child;
+        let client = AcpClient::new(connected.peer);
+
+        // Collect available_commands_update notifications emitted right after session/new.
+        let collected_commands = Arc::new(Mutex::new(Vec::<crate::acp::AvailableCommand>::new()));
+        let cmd_sink = Arc::clone(&collected_commands);
+        let mut events = connected.events;
+        let pump = tokio::spawn(async move {
+            while let Some(ev) = events.recv().await {
+                if let PeerEvent::Notification { method, params } = ev {
+                    if method == "session/update" {
+                        if let Some(val) = params {
+                            if let Ok(notif) =
+                                serde_json::from_value::<SessionUpdateNotification>(val)
+                            {
+                                if let crate::acp::ParsedSessionUpdate::AvailableCommandsUpdate {
+                                    commands,
+                                } = parse_session_update(&notif.update)
+                                {
+                                    *cmd_sink.lock().await = commands;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let client_meta = if manifest.capabilities.client_initialize_meta.is_null() {
+            None
+        } else {
+            Some(manifest.capabilities.client_initialize_meta.clone())
+        };
+        let timeout = Duration::from_secs(manifest.launch.connect_timeout_secs.max(10));
+        let init_res = tokio::time::timeout(
+            timeout,
+            client.initialize("polyglot-acpd", env!("CARGO_PKG_VERSION"), client_meta),
+        )
+        .await;
+
+        let mut extra = BTreeMap::new();
+        let outcome: Result<()> = match init_res {
+            Ok(Ok(init)) => {
+                extra.insert("providerId".to_string(), json!(manifest.id));
+                extra.insert("protocolVersion".to_string(), json!(init.protocol_version));
+                extra.insert("agentInfo".to_string(), json!(init.agent_info));
+                extra.insert(
+                    "agentCapabilities".to_string(),
+                    json!(init.agent_capabilities),
+                );
+                extra.insert("authMethods".to_string(), json!(init.auth_methods));
+
+                if req.include_session_probe {
+                    if let Ok(Ok(sess)) =
+                        tokio::time::timeout(timeout, client.new_session(&cwd, Vec::new(), None))
+                            .await
+                    {
+                        extra.insert("configOptions".to_string(), json!(sess.config_options));
+                        extra.insert("tierName".to_string(), json!(sess.tier_name()));
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        let cmds = collected_commands.lock().await.clone();
+                        extra.insert("commands".to_string(), json!(cmds));
+                    }
+                }
+                Ok(())
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(AcpdError::Timeout(format!(
+                "{} probe timed out",
+                manifest.name
+            ))),
+        };
+
+        client.close().await;
+        pump.abort();
+        if let Some(mut c) = child.take() {
+            c.kill_tree().await;
+        }
+
+        match outcome {
+            Ok(()) => {
+                self.emit_ack_extra(corr_id, Some("provider_probed".to_string()), None, extra)
+            }
+            Err(err) => self.emit_error(corr_id, "provider_probe_failed", err.to_string()),
+        }
+    }
+
+    async fn handle_provider_auth(&self, corr_id: String, req: ProviderAuthRequest) {
+        let Some(manifest) = self.find_manifest(&req.provider_id).await else {
+            self.emit_error(
+                corr_id,
+                "provider_not_found",
+                format!("provider \"{}\" not found", req.provider_id),
+            );
+            return;
+        };
+        let cwd = req.working_directory.unwrap_or_default();
+        let empty_env = BTreeMap::new();
+        let connected = match self
+            .inner
+            .transport_factory
+            .connect(&manifest, &cwd, &empty_env)
+            .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                self.emit_error(corr_id, "provider_auth_failed", err.to_string());
+                return;
+            }
+        };
+        let mut child = connected.child;
+        let client = AcpClient::new(connected.peer);
+        let auth_sid = format!("provider_auth:{}", manifest.id);
+        self.spawn_peer_event_pump(auth_sid, connected.events);
+
+        let timeout = Duration::from_secs(manifest.launch.connect_timeout_secs.max(15));
+        let res = match tokio::time::timeout(
+            timeout,
+            client.initialize("polyglot-acpd", env!("CARGO_PKG_VERSION"), None),
+        )
+        .await
+        {
+            Ok(Ok(_)) => client.authenticate(&req.method_id, req.meta).await,
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(AcpdError::Timeout("initialize timed out".to_string())),
+        };
+
+        client.close().await;
+        if let Some(mut c) = child.take() {
+            c.kill_tree().await;
+        }
+
+        match res {
+            Ok(()) => self.emit_ack(corr_id, Some("authenticated".to_string()), None),
+            Err(err) => self.emit_error(corr_id, "provider_auth_failed", err.to_string()),
+        }
+    }
+
+    async fn handle_provider_logout(&self, corr_id: String, req: ProviderLogoutRequest) {
+        let Some(manifest) = self.find_manifest(&req.provider_id).await else {
+            self.emit_error(
+                corr_id,
+                "provider_not_found",
+                format!("provider \"{}\" not found", req.provider_id),
+            );
+            return;
+        };
+        let cwd = req.working_directory.unwrap_or_default();
+        let empty_env = BTreeMap::new();
+        let connected = match self
+            .inner
+            .transport_factory
+            .connect(&manifest, &cwd, &empty_env)
+            .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                self.emit_error(corr_id, "provider_logout_failed", err.to_string());
+                return;
+            }
+        };
+        let mut child = connected.child;
+        let client = AcpClient::new(connected.peer);
+
+        let timeout = Duration::from_secs(manifest.launch.connect_timeout_secs.max(10));
+        let res = match tokio::time::timeout(
+            timeout,
+            client.initialize("polyglot-acpd", env!("CARGO_PKG_VERSION"), None),
+        )
+        .await
+        {
+            Ok(Ok(_)) => client.logout().await,
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(AcpdError::Timeout("initialize timed out".to_string())),
+        };
+
+        client.close().await;
+        if let Some(mut c) = child.take() {
+            c.kill_tree().await;
+        }
+
+        match res {
+            Ok(()) => self.emit_ack(corr_id, Some("logged_out".to_string()), None),
+            Err(err) => self.emit_error(corr_id, "provider_logout_failed", err.to_string()),
+        }
+    }
+
     async fn handle_send_to_session(&self, corr_id: String, req: SendToSessionRequest) {
         if req.delegation_chain.len() >= MAX_DELEGATION_DEPTH {
             self.emit_error(
@@ -1071,13 +2294,14 @@ impl AcpdEngine {
             sid
         } else {
             let sid = format!("sess_{}", Uuid::new_v4().simple());
-            let agent_id = req.agent_id.unwrap_or_else(|| {
-                self.inner
-                    .manifests
+            let default_agent = {
+                let manifests = self.inner.manifests.lock().await;
+                manifests
                     .first()
                     .map(|m| m.id.clone())
                     .unwrap_or_else(|| "agy".to_string())
-            });
+            };
+            let agent_id = req.agent_id.unwrap_or(default_agent);
             let state = SessionState::new(
                 sid.clone(),
                 Some(self.inner.config.node_id.clone()),
@@ -1087,37 +2311,43 @@ impl AcpdEngine {
                 req.title.unwrap_or_else(|| "Delegated Session".to_string()),
                 &now_rfc3339(),
             );
-            let _ = self.inner.store.save_session(state.clone()).await;
             self.inner.sessions.lock().await.insert(
                 sid.clone(),
-                ManagedSession {
+                ManagedSession::new(
                     state,
-                    live: None,
-                    coalescer: DeltaCoalescer::new(self.inner.config.coalesce_window_ms),
-                    delta_ring: DeltaRingBuffer::default(),
-                    idempotency: IdempotencyWindow::default(),
-                    queued_prompts: VecDeque::new(),
-                    pending_handoff_context: None,
-                    replaying_load: false,
-                    subscribers: 0,
-                },
+                    self.inner.config.coalesce_window_ms,
+                    Vec::new(),
+                    None,
+                    BTreeMap::new(),
+                    false,
+                ),
             );
             sid
         };
 
         let depth = (req.delegation_chain.len() as u32) + 1;
         let caller_node = req.caller_node_id.clone();
-        let caller_sid = req.caller_session_id.clone();
         let wait_for_turn = req.wait_for_turn;
         let engine = self.clone();
         let sid_clone = target_session_id.clone();
-        let prompt = req.prompt;
+        let item = QueuedPrompt {
+            id: format!("q_{}", Uuid::new_v4().simple()),
+            prompt: req.prompt,
+            blocks: Vec::new(),
+            attachments: Vec::new(),
+            invoked_skill_label: None,
+            compat_notice: None,
+            workflow_mode_name: None,
+            sender_device_name: None,
+            source_session_id: req.caller_session_id,
+            source_session_title: None,
+            delegation_depth: Some(depth),
+            created_at: now_rfc3339(),
+        };
 
         if wait_for_turn {
             tokio::spawn(async move {
-                engine
-                    .run_prompt_turn(sid_clone.clone(), prompt, caller_sid, None, Some(depth))
-                    .await;
+                engine.run_prompt_turn(sid_clone.clone(), item).await;
                 let last_text = {
                     let map = engine.inner.sessions.lock().await;
                     map.get(&sid_clone).and_then(|s| {
@@ -1144,46 +2374,35 @@ impl AcpdEngine {
         } else {
             self.emit_ack(corr_id, Some(target_session_id.clone()), None);
             tokio::spawn(async move {
-                engine
-                    .run_prompt_turn(sid_clone, prompt, caller_sid, None, Some(depth))
-                    .await;
+                engine.run_prompt_turn(sid_clone, item).await;
             });
         }
     }
 
-    async fn run_prompt_turn(
-        &self,
-        session_id: String,
-        prompt: String,
-        source_session_id: Option<String>,
-        source_session_title: Option<String>,
-        delegation_depth: Option<u32>,
-    ) {
-        let mut next_item = Some(QueuedPrompt {
-            prompt,
-            source_session_id,
-            source_session_title,
-            delegation_depth,
-        });
+    async fn run_prompt_turn(&self, session_id: String, initial_item: QueuedPrompt) {
+        let mut next_item = Some(initial_item);
 
         while let Some(item) = next_item.take() {
             // 1. Apply user prompt into state & emit delta.
-            let handoff_prefix = {
+            {
                 let mut map = self.inner.sessions.lock().await;
                 let Some(sess) = map.get_mut(&session_id) else {
                     return;
                 };
-                let ops = sess.state.apply_user_prompt(
+                let ops = sess.state.apply_user_prompt_rich(
                     item.prompt.clone(),
                     &now_rfc3339(),
                     false,
+                    item.attachments,
+                    item.invoked_skill_label,
+                    item.compat_notice,
                     item.source_session_id,
                     item.source_session_title,
                     item.delegation_depth,
+                    item.sender_device_name,
                 );
                 self.push_ops_and_maybe_flush(sess, ops);
-                sess.pending_handoff_context.take()
-            };
+            }
 
             // 2. Ensure live ACP connection via 3-tier cold resume.
             let (client, acp_sid) = match self.ensure_connected(&session_id).await {
@@ -1195,27 +2414,60 @@ impl AcpdEngine {
             };
 
             // 3. Build prompt blocks (prepending delta handoff preamble if Tier 3 fallback occurred).
-            let full_text = match handoff_prefix {
-                Some(prefix) => format!("{prefix}\n\n{prompt}", prompt = item.prompt),
-                None => item.prompt,
+            let handoff_prefix = {
+                let mut map = self.inner.sessions.lock().await;
+                map.get_mut(&session_id)
+                    .and_then(|s| s.pending_handoff_context.take())
             };
-            let turn_start = Instant::now();
-            let prompt_res = client
-                .prompt(&acp_sid, vec![ContentBlock::Text { text: full_text }])
-                .await;
+            let mut prompt_blocks = if item.blocks.is_empty() {
+                vec![ContentBlock::Text { text: item.prompt }]
+            } else {
+                item.blocks
+            };
+            if let Some(prefix) = handoff_prefix {
+                prompt_blocks.insert(0, ContentBlock::Text { text: prefix });
+            }
 
-            // 4. Finalize turn & persist to SQLite WAL + update provider affinity.
+            let turn_start = Instant::now();
+            let prompt_res = client.prompt(&acp_sid, prompt_blocks).await;
+
+            // 4. Finalize turn, update in-memory provider affinity, and drain FIFO queue if unpaused.
             match prompt_res {
                 Ok(res) => {
                     let duration_ms = turn_start.elapsed().as_millis() as u64;
-                    let (state_to_save, affinity_to_save, queued_next) = {
+                    let queued_next = {
                         let mut map = self.inner.sessions.lock().await;
                         let Some(sess) = map.get_mut(&session_id) else {
                             return;
                         };
-                        let ops =
+                        let mut ops =
                             sess.state
                                 .apply_turn_result(&res, &now_rfc3339(), Some(duration_ms));
+                        if let Some(aid) = sess.state.acp_session_id.clone() {
+                            let agent_id = sess.state.header.agent_id.clone();
+                            let entry_count = sess.state.entries.len() as u64;
+                            sess.provider_affinities.insert(
+                                agent_id,
+                                ProviderAffinityRecord {
+                                    acp_session_id: aid,
+                                    synced_entry_count: entry_count,
+                                },
+                            );
+                            ops.push(sess.affinities_replace_op());
+                        }
+                        let popped = if res.stop_reason == crate::acp::StopReason::Cancelled
+                            || sess.is_queue_paused
+                        {
+                            None
+                        } else {
+                            let popped = sess.queued_prompts.pop_front();
+                            if popped.is_some() {
+                                sess.state.header.queued_prompt_count =
+                                    sess.queued_prompts.len() as u32;
+                                ops.push(sess.queue_replace_op());
+                            }
+                            popped
+                        };
                         self.push_ops_and_maybe_flush(sess, ops);
                         if let Some(batch) =
                             sess.coalescer.flush(&session_id, sess.state.next_seq())
@@ -1223,30 +2475,8 @@ impl AcpdEngine {
                             sess.delta_ring.push(batch.clone());
                             self.emit_delta(batch);
                         }
-                        let aff = sess
-                            .state
-                            .acp_session_id
-                            .as_ref()
-                            .map(|aid| ProviderAffinity {
-                                session_id: session_id.clone(),
-                                agent_id: sess.state.header.agent_id.clone(),
-                                acp_session_id: aid.clone(),
-                                synced_entry_count: sess.state.entries.len() as u64,
-                            });
-                        let popped = if res.stop_reason == crate::acp::StopReason::Cancelled {
-                            None
-                        } else {
-                            let item = sess.queued_prompts.pop_front();
-                            sess.state.header.queued_prompt_count =
-                                sess.queued_prompts.len() as u32;
-                            item
-                        };
-                        (sess.state.clone(), aff, popped)
+                        popped
                     };
-                    let _ = self.inner.store.save_session(state_to_save).await;
-                    if let Some(aff) = affinity_to_save {
-                        let _ = self.inner.store.save_affinity(aff).await;
-                    }
                     next_item = queued_next;
                 }
                 Err(err) => {
@@ -1262,7 +2492,15 @@ impl AcpdEngine {
     /// 2. `session/load` (with replay dedup)
     /// 3. `session/new` + compact delta handoff preamble
     async fn ensure_connected(&self, session_id: &str) -> Result<(AcpClient, String)> {
-        let (agent_id, workspace_path, existing_entries_summary) = {
+        let (
+            agent_id,
+            workspace_path,
+            existing_entries_summary,
+            affinity,
+            mcp_servers,
+            system_prompt,
+            env_overrides,
+        ) = {
             let mut map = self.inner.sessions.lock().await;
             let sess = map
                 .get_mut(session_id)
@@ -1273,22 +2511,39 @@ impl AcpdEngine {
                 }
             }
             sess.state.header.status = SessionStatus::Connecting;
-            let summary = build_handoff_summary(&sess.state.entries);
+            // Exclude the current turn's just-appended UserPrompt when building a
+            // Tier-3 fallback handoff summary so Turn 1 never echoes itself as history.
+            let prior_entries = match sess.state.entries.last() {
+                Some(TranscriptEntry::UserPrompt { .. }) => {
+                    &sess.state.entries[..sess.state.entries.len().saturating_sub(1)]
+                }
+                _ => &sess.state.entries[..],
+            };
+            let summary = sess
+                .pending_handoff_context
+                .clone()
+                .or_else(|| build_handoff_summary(prior_entries));
+            let agent_id = sess.state.header.agent_id.clone();
+            let aff = sess.provider_affinities.get(&agent_id).cloned();
             (
-                sess.state.header.agent_id.clone(),
+                agent_id,
                 sess.state.header.workspace_path.clone(),
                 summary,
+                aff,
+                sess.mcp_servers.clone(),
+                sess.system_prompt.clone(),
+                sess.env_overrides.clone(),
             )
         };
 
-        let manifest = self.find_manifest(&agent_id).cloned().ok_or_else(|| {
+        let manifest = self.find_manifest(&agent_id).await.ok_or_else(|| {
             AcpdError::NotFound(format!("provider manifest \"{agent_id}\" not loaded"))
         })?;
 
         let connected = self
             .inner
             .transport_factory
-            .connect(&manifest, &workspace_path)
+            .connect(&manifest, &workspace_path, &env_overrides)
             .await?;
         let client = AcpClient::new(connected.peer);
 
@@ -1308,14 +2563,6 @@ impl AcpdEngine {
         .await
         .map_err(|_| AcpdError::Timeout(format!("{} initialize timed out", manifest.name)))??;
 
-        let affinity = self
-            .inner
-            .store
-            .load_affinity(session_id.to_string(), agent_id.clone())
-            .await
-            .ok()
-            .flatten();
-
         // 3-Tier Resume Ladder.
         let mut handoff_needed = false;
         let session_result = 'resume: {
@@ -1323,7 +2570,7 @@ impl AcpdEngine {
                 // Tier 1: session/resume
                 if init_result.has_session_capability("resume") {
                     if let Ok(res) = client
-                        .resume_session(&aff.acp_session_id, &workspace_path, Vec::new())
+                        .resume_session(&aff.acp_session_id, &workspace_path, mcp_servers.clone())
                         .await
                     {
                         break 'resume res;
@@ -1338,7 +2585,7 @@ impl AcpdEngine {
                         }
                     }
                     let load_res = client
-                        .load_session(&aff.acp_session_id, &workspace_path, Vec::new())
+                        .load_session(&aff.acp_session_id, &workspace_path, mcp_servers.clone())
                         .await;
                     {
                         let mut map = self.inner.sessions.lock().await;
@@ -1356,7 +2603,7 @@ impl AcpdEngine {
                 handoff_needed = true;
             }
             client
-                .new_session(&workspace_path, Vec::new(), None)
+                .new_session(&workspace_path, mcp_servers, system_prompt)
                 .await?
         };
 
@@ -1364,9 +2611,25 @@ impl AcpdEngine {
         {
             let mut map = self.inner.sessions.lock().await;
             if let Some(sess) = map.get_mut(session_id) {
-                let ops = sess
+                let mut ops = sess
                     .state
                     .apply_session_new(&session_result, &now_rfc3339());
+                if !acp_sid.is_empty() {
+                    let synced = sess
+                        .provider_affinities
+                        .get(&agent_id)
+                        .filter(|a| a.acp_session_id == acp_sid)
+                        .map(|a| a.synced_entry_count)
+                        .unwrap_or(0);
+                    sess.provider_affinities.insert(
+                        agent_id,
+                        ProviderAffinityRecord {
+                            acp_session_id: acp_sid.clone(),
+                            synced_entry_count: synced,
+                        },
+                    );
+                    ops.push(sess.affinities_replace_op());
+                }
                 self.push_ops_and_maybe_flush(sess, ops);
                 if handoff_needed {
                     sess.pending_handoff_context = existing_entries_summary;
@@ -1403,7 +2666,7 @@ impl AcpdEngine {
                             let mut map = engine.inner.sessions.lock().await;
                             if let Some(sess) = map.get_mut(&session_id) {
                                 // During Tier-2 `session/load`, suppress replayed chat entries that
-                                // are already persisted in SQLite while still accepting metadata/config.
+                                // are already hydrated while still accepting metadata/config.
                                 if sess.replaying_load
                                     && matches!(
                                         parsed,
@@ -1475,6 +2738,26 @@ impl AcpdEngine {
                         return;
                     }
                 };
+
+                // Honor session-level bypass-permissions policy immediately with zero round-trip.
+                let bypass = {
+                    let map = self.inner.sessions.lock().await;
+                    map.get(session_id)
+                        .map(|s| s.bypass_permissions)
+                        .unwrap_or(false)
+                };
+                if bypass {
+                    if let Some(opt_id) = pick_auto_allow_option(&parsed.options) {
+                        let _ = req
+                            .responder
+                            .reply_result(json!({
+                                "outcome": { "outcome": "selected", "optionId": opt_id }
+                            }))
+                            .await;
+                        return;
+                    }
+                }
+
                 let tc_title = parsed
                     .tool_call
                     .get("title")
@@ -1661,15 +2944,18 @@ impl AcpdEngine {
         if let Some(sess) = map.get_mut(session_id) {
             sess.state.header.status = SessionStatus::Error;
             sess.state.header.activity_state = AgentActivityState::Error;
-            self.push_ops_and_maybe_flush(
-                sess,
-                vec![TranscriptDeltaOp::StatusUpdate {
-                    status: SessionStatus::Error,
-                    activity_state: AgentActivityState::Error,
-                    detail: Some(message),
-                    last_stop_reason: None,
-                }],
-            );
+            let mut ops = vec![TranscriptDeltaOp::StatusUpdate {
+                status: SessionStatus::Error,
+                activity_state: AgentActivityState::Error,
+                detail: Some(message),
+                last_stop_reason: None,
+            }];
+            if !sess.queued_prompts.is_empty() {
+                sess.is_queue_paused = true;
+                sess.queue_pause_reason = Some("error".to_string());
+                ops.push(sess.queue_replace_op());
+            }
+            self.push_ops_and_maybe_flush(sess, ops);
         }
     }
 
@@ -1724,10 +3010,21 @@ impl AcpdEngine {
         detail: Option<String>,
         session: Option<SessionHeader>,
     ) {
+        self.emit_ack_extra(correlation_id, detail, session, BTreeMap::new());
+    }
+
+    fn emit_ack_extra(
+        &self,
+        correlation_id: String,
+        detail: Option<String>,
+        session: Option<SessionHeader>,
+        extra: BTreeMap<String, Value>,
+    ) {
         let payload = AckPayload {
             ok: true,
             detail,
             session,
+            extra,
         };
         let mut env = Envelope::new(
             new_msg_id(),
@@ -1762,9 +3059,28 @@ impl AcpdEngine {
         let _ = self.inner.outbound_tx.send(env);
     }
 
-    fn find_manifest(&self, agent_id: &str) -> Option<&ProviderManifest> {
-        self.inner.manifests.iter().find(|m| m.id == agent_id)
+    async fn find_manifest(&self, agent_id: &str) -> Option<ProviderManifest> {
+        self.inner
+            .manifests
+            .lock()
+            .await
+            .iter()
+            .find(|m| m.id == agent_id)
+            .cloned()
     }
+}
+
+fn pick_auto_allow_option(options: &[PermissionOption]) -> Option<String> {
+    options
+        .iter()
+        .find(|o| o.kind == "allow_always")
+        .or_else(|| options.iter().find(|o| o.kind == "allow_once"))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|o| !o.kind.to_lowercase().contains("reject"))
+        })
+        .map(|o| o.option_id.clone())
 }
 
 fn build_session_snapshot(
@@ -1781,6 +3097,12 @@ fn build_session_snapshot(
         config_options: sess.state.config_options.clone(),
         available_commands: sess.state.available_commands.clone(),
         pending_approvals,
+        acp_session_id: sess.state.acp_session_id.clone(),
+        provider_affinities: sess.provider_affinities.clone(),
+        queued_prompts: sess.queue_records(),
+        is_queue_paused: sess.is_queue_paused,
+        queue_pause_reason: sess.queue_pause_reason.clone(),
+        bypass_permissions: sess.bypass_permissions,
     }
 }
 
@@ -1872,6 +3194,7 @@ mod tests {
             &'a self,
             _manifest: &'a ProviderManifest,
             _working_dir: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
         ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
             Box::pin(async move {
                 let (client_read, mut server_write) = tokio::io::duplex(16384);
@@ -1919,8 +3242,23 @@ mod tests {
                                     .await
                                     .unwrap();
                             }
+                            Some("session/resume") => {
+                                let sid = frame
+                                    .params
+                                    .as_ref()
+                                    .and_then(|p| p["sessionId"].as_str())
+                                    .unwrap_or("acp-resumed");
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": { "sessionId": sid }
+                                });
+                                server_write
+                                    .write_all(format!("{resp}\n").as_bytes())
+                                    .await
+                                    .unwrap();
+                            }
                             Some("session/prompt") => {
-                                // Emit permission request first.
                                 let perm = json!({
                                     "jsonrpc": "2.0",
                                     "id": 77,
@@ -1939,7 +3277,6 @@ mod tests {
                                     .unwrap();
                                 server_write.flush().await.unwrap();
 
-                                // Wait for permission decision reply from engine.
                                 let mut perm_reply = String::new();
                                 reader.read_line(&mut perm_reply).await.unwrap();
                                 let reply_frame: JsonRpcFrame =
@@ -1949,7 +3286,6 @@ mod tests {
                                     "allow_once"
                                 );
 
-                                // Stream assistant chunks and finish turn.
                                 let chunk1 = json!({
                                     "jsonrpc": "2.0",
                                     "method": "session/update",
@@ -1999,26 +3335,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_engine_session_prompt_approval_delta_and_fts() {
+    async fn full_stateless_engine_session_prompt_approval_hydrate_and_switch() {
         let yaml = include_str!("../../../spec/providers/antigravity.yaml");
         let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
-        let config = EngineConfig {
-            node_id: "node-test-1".to_string(),
-            node_name: "Test Daemon".to_string(),
-            manifests: vec![manifest],
-            ..Default::default()
-        };
-        let engine = AcpdEngine::with_transport_factory(config, Arc::new(MockAcpFactory))
-            .await
-            .expect("create engine");
+        let engine = AcpdEngine::with_transport_factory(
+            EngineConfig {
+                node_id: "test-node".to_string(),
+                node_name: "Test Node".to_string(),
+                node_kind: NodeKind::AcpdDaemon,
+                providers_dir: None,
+                manifests: vec![manifest],
+                coalesce_window_ms: 8,
+            },
+            Arc::new(MockAcpFactory),
+        )
+        .await
+        .expect("engine");
+
         let mut rx = engine.subscribe_events();
 
-        // 1. Create session via Hub Protocol v1 envelope.
+        // 1. Create session via Hub Protocol v1 envelope with mcpServers passthrough.
         let create_env = Envelope::new(
             "req-create",
             "session.create",
             now_rfc3339(),
-            json!({ "workspacePath": "/repo", "agentId": "agy", "title": "Engine E2E" }),
+            json!({
+                "workspacePath": "/repo",
+                "agentId": "agy",
+                "title": "Engine E2E",
+                "mcpServers": [{ "name": "polyglot_plan", "url": "http://127.0.0.1:1234/mcp" }]
+            }),
         );
         engine.handle_envelope(create_env).await;
 
@@ -2034,7 +3380,12 @@ mod tests {
             "req-prompt",
             "prompt.send",
             now_rfc3339(),
-            json!({ "sessionId": session_id, "prompt": "Run cargo test" }),
+            json!({
+                "sessionId": session_id,
+                "prompt": "Run cargo test",
+                "clientMessageId": "cmid-1",
+                "senderDeviceName": "MacBook Pro"
+            }),
         );
         engine.handle_envelope(prompt_env).await;
 
@@ -2049,7 +3400,7 @@ mod tests {
         .await
         .expect("approval requested");
 
-        // 3. Approve permission -> agent finishes turn -> deltas stream -> SQLite persists!
+        // 3. Approve permission -> agent finishes turn -> deltas stream + affinity recorded.
         let decide_env = Envelope::new(
             "req-approve",
             "approval.decide",
@@ -2084,7 +3435,7 @@ mod tests {
         .expect("turn finished");
         assert!(saw_done);
 
-        // 4. Subscribe -> snapshot contains full normalized transcript.
+        // 4. Subscribe -> snapshot contains normalized transcript AND providerAffinities.
         let sub_env = Envelope::new(
             "req-sub",
             "session.subscribe",
@@ -2105,17 +3456,73 @@ mod tests {
         let entries = snap.payload["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0]["type"], "user_prompt");
+        assert_eq!(entries[0]["senderDeviceName"], "MacBook Pro");
         assert_eq!(entries[1]["type"], "assistant_message");
         assert_eq!(entries[1]["text"], "All tests passed!");
+        assert_eq!(
+            snap.payload["providerAffinities"]["agy"]["acpSessionId"],
+            "acp-mock-1"
+        );
 
-        // 5. FTS5 search finds persisted assistant transcript!
-        let hits = engine
-            .store()
-            .search_fts("passed".to_string(), 10)
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].session_id, session_id);
+        // 5. Stateless cold hydrate with bypassPermissions auto-approves cleanly via Tier 1 resume!
+        let hydrate_env = Envelope::new(
+            "req-hydrate",
+            "session.hydrate",
+            now_rfc3339(),
+            json!({
+                "sessionId": "cold-sess-1",
+                "agentId": "agy",
+                "workspacePath": "/repo",
+                "title": "Cold Hydrated",
+                "initialSeq": 10,
+                "bypassPermissions": true,
+                "providerAffinities": {
+                    "agy": { "acpSessionId": "acp-saved-99", "syncedEntryCount": 2 }
+                }
+            }),
+        );
+        engine.handle_envelope(hydrate_env).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = rx.recv().await.unwrap();
+                if ev.correlation_id.as_deref() == Some("req-hydrate") {
+                    assert_eq!(ev.payload["detail"], "session_hydrated");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("hydrated ack");
+
+        engine
+            .handle_envelope(Envelope::new(
+                "req-cold-prompt",
+                "prompt.send",
+                now_rfc3339(),
+                json!({ "sessionId": "cold-sess-1", "prompt": "Resume me" }),
+            ))
+            .await;
+
+        let mut cold_done = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(ev) = rx.recv().await {
+                if ev.message_type == "session.delta" && ev.payload["sessionId"] == "cold-sess-1" {
+                    assert!(ev.payload["seq"].as_u64().unwrap() > 10);
+                    if let Some(ops) = ev.payload["ops"].as_array() {
+                        if ops
+                            .iter()
+                            .any(|op| op["op"] == "status_update" && op["activityState"] == "done")
+                        {
+                            cold_done = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("cold turn finished via bypassPermissions");
+        assert!(cold_done);
     }
 
     #[tokio::test]
