@@ -645,6 +645,14 @@ pub struct QueuedPromptRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_device_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegation_chain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
 }
 
@@ -767,6 +775,14 @@ pub struct PromptSendRequest {
     pub client_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegation_chain: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1130,6 +1146,8 @@ pub struct ProviderProbeRequest {
     pub working_directory: Option<String>,
     #[serde(default)]
     pub include_session_probe: bool,
+    #[serde(default)]
+    pub include_model_config_probe: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env_overrides: BTreeMap<String, String>,
 }
@@ -1144,6 +1162,15 @@ pub struct ProviderAuthRequest {
     pub working_directory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
+    #[serde(default)]
+    pub logout_first: bool,
+}
+
+/// `provider.auth.cancel` request payload (aborts an in-flight `provider.auth`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAuthCancelRequest {
+    pub provider_id: String,
 }
 
 /// `provider.logout` request payload (runs ACP `logout`).
@@ -1153,6 +1180,25 @@ pub struct ProviderLogoutRequest {
     pub provider_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_directory: Option<String>,
+}
+
+/// `provider.query` request payload (runs a short-lived ACP provider query such as
+/// extension RPCs like `_x.ai/billing` or a one-shot prompt like Codex `/status`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderQueryRequest {
+    pub provider_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
+    /// Required ACP extension RPC methods to invoke after `initialize`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extension_methods: Vec<String>,
+    /// Optional ACP extension RPC methods whose failures are ignored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_extension_methods: Vec<String>,
+    /// Optional one-shot prompt text executed inside a temporary session (`session/new` + `session/prompt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_text: Option<String>,
 }
 
 /// `session.config.set` request payload.

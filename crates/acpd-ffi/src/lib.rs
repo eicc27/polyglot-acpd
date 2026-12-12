@@ -1,36 +1,27 @@
-//! Dual-surface C-ABI FFI boundary for embedding `acpd-core` into `polyglot-client` Desktop.
+//! C-ABI FFI boundary for embedding `acpd-core` into `polyglot-client` Desktop.
 //!
-//! Exposes two complementary zero-IPC-hop surfaces over a single embedded Tokio runtime:
-//! 1. **Low-level ACP Connection Transport (`acpd_conn_*`):** Drop-in native replacement for
-//!    Flutter's `packages/acp` + `AgentConnection` (Win32 Job Objects / Unix process groups,
-//!    streaming NDJSON JSON-RPC 2.0 peer, wire logs, stderr streaming, and zero-polling push
-//!    callbacks via Dart `NativeCallable.listener`).
-//! 2. **High-level Node/Hub Protocol v1 Engine (`acpd_engine_*`):** Stateless-disk ACP runtime
-//!    (3-tier cold resume via `session.hydrate`, 16 ms coalesced deltas, in-memory sync ring,
-//!    single-winner approvals) matching `acpd-daemon` 1:1.
+//! Exposes the zero-IPC-hop Node/Hub Protocol v1 Engine (`acpd_engine_*`) over a single
+//! embedded Tokio runtime: stateless-disk ACP runtime (3-tier cold resume via `session.hydrate`,
+//! event-driven 16 ms coalesced deltas with instant TTFT, byte-bounded in-memory sync ring,
+//! single-winner approvals, and Win32 Job Object / Unix process group isolation) matching
+//! `acpd-daemon` 1:1.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use acpd_core::acp::{JsonRpcError, JsonRpcId};
 use acpd_core::engine::{AcpdEngine, EngineConfig};
-use acpd_core::error::AcpdError;
 use acpd_core::hub::{Envelope, NodeKind};
-use acpd_core::process::{resolve_executable, ManagedChild, SpawnConfig};
+use acpd_core::process::resolve_executable;
 use acpd_core::provider::{load_provider_manifest_str, ProviderManifest};
-use acpd_core::transport::{JsonRpcPeer, PeerEvent, RequestResponder};
 use acpd_core::HUB_PROTOCOL_VERSION;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::runtime::Runtime;
-use tokio::sync::Mutex as AsyncMutex;
 
 /// Asynchronous event callback pushed from Rust worker tasks to the host (e.g. Dart
 /// `NativeCallable.listener`).
@@ -110,21 +101,12 @@ impl EventSink {
     }
 }
 
-struct ManagedConnection {
-    peer: JsonRpcPeer,
-    child: Arc<AsyncMutex<Option<ManagedChild>>>,
-    pending_incoming: Arc<AsyncMutex<HashMap<String, RequestResponder>>>,
-    sink: Arc<EventSink>,
-}
-
-/// Opaque handle representing an embedded `polyglot-acpd` runtime + engine + connection registry.
+/// Opaque handle representing an embedded `polyglot-acpd` Tokio runtime and Hub Protocol v1 engine.
 pub struct AcpdHandle {
     pub protocol_version: u32,
     runtime: Runtime,
     engine: AcpdEngine,
     engine_sink: Arc<EventSink>,
-    next_conn_id: AtomicU64,
-    connections: Mutex<HashMap<u64, Arc<ManagedConnection>>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -142,20 +124,6 @@ struct FfiEngineConfig {
     manifests_yaml: Vec<String>,
     #[serde(default)]
     coalesce_window_ms: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FfiSpawnConfig {
-    command: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    working_directory: Option<String>,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-    #[serde(default)]
-    fallback_search_paths: Vec<String>,
 }
 
 fn into_c_string(s: String) -> *mut c_char {
@@ -246,8 +214,6 @@ fn create_handle_internal(cfg: FfiEngineConfig) -> Result<AcpdHandle, String> {
         runtime,
         engine,
         engine_sink,
-        next_conn_id: AtomicU64::new(1),
-        connections: Mutex::new(HashMap::new()),
     })
 }
 
@@ -306,25 +272,11 @@ pub unsafe extern "C" fn acpd_destroy(handle: *mut AcpdHandle) {
         runtime,
         engine,
         engine_sink,
-        connections,
         ..
     } = *handle;
     engine_sink.clear_target();
 
-    let conns: Vec<Arc<ManagedConnection>> = connections
-        .lock()
-        .map(|mut map| map.drain().map(|(_, v)| v).collect())
-        .unwrap_or_default();
-
     runtime.block_on(async move {
-        for conn in conns {
-            conn.sink.clear_target();
-            conn.peer.close().await;
-            let mut child_guard = conn.child.lock().await;
-            if let Some(mut child) = child_guard.take() {
-                child.kill_tree().await;
-            }
-        }
         engine.shutdown().await;
     });
 
@@ -376,485 +328,7 @@ pub unsafe extern "C" fn acpd_resolve_executable_json(
 }
 
 // ---------------------------------------------------------------------------
-// Surface 1: Low-Level ACP Connection Transport (`acpd_conn_*`)
-// ---------------------------------------------------------------------------
-
-/// Spawns a supervised ACP agent subprocess (Win32 Job Object / Unix process group) and attaches
-/// a Rust Tokio NDJSON [`JsonRpcPeer`].
-///
-/// Returns `{"ok":true,"connId":<u64>,"pid":<u32>,"resolvedExecutable":"..."}` or an error JSON.
-///
-/// # Safety
-/// `handle` must be a valid [`AcpdHandle`] pointer. `config_json` must be a valid null-terminated
-/// UTF-8 C string. If `callback` is `Some`, it must remain valid until `acpd_conn_close` or
-/// `acpd_destroy` completes.
-#[no_mangle]
-pub unsafe extern "C" fn acpd_conn_spawn(
-    handle: *mut AcpdHandle,
-    config_json: *const c_char,
-    callback: Option<AcpdEventCallback>,
-    user_data: *mut c_void,
-) -> *mut c_char {
-    let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return json_c_string(json!({ "ok": false, "error": "handle was null" }));
-    };
-    let raw_cfg = match unsafe { read_optional_c_str(config_json) } {
-        Ok(Some(s)) => s,
-        Ok(None) => return json_c_string(json!({ "ok": false, "error": "config_json was null" })),
-        Err(e) => return json_c_string(json!({ "ok": false, "error": e })),
-    };
-    let cfg: FfiSpawnConfig = match serde_json::from_str(&raw_cfg) {
-        Ok(c) => c,
-        Err(e) => {
-            return json_c_string(
-                json!({ "ok": false, "error": format!("invalid config_json: {e}") }),
-            )
-        }
-    };
-
-    let spawn_cfg = SpawnConfig {
-        command: cfg.command,
-        args: cfg.args,
-        working_dir: cfg.working_directory.map(PathBuf::from),
-        env: cfg.env,
-        fallback_search_paths: cfg.fallback_search_paths,
-    };
-
-    let target = callback.map(|cb| CallbackTarget {
-        callback: cb,
-        user_data: user_data as usize,
-    });
-    let sink = EventSink::new(target);
-
-    let spawn_res = handle.runtime.block_on(async {
-        let mut child = ManagedChild::spawn(&spawn_cfg)?;
-        let resolved_exec = child.resolved_executable().to_string_lossy().to_string();
-        let pid = child.id().unwrap_or(0);
-        let stdin = child
-            .take_stdin()
-            .ok_or_else(|| AcpdError::Transport("child stdin unavailable".to_string()))?;
-        let stdout = child
-            .take_stdout()
-            .ok_or_else(|| AcpdError::Transport("child stdout unavailable".to_string()))?;
-        let stderr = child.take_stderr();
-        let (peer, events) = JsonRpcPeer::spawn(stdout, stdin);
-        Ok::<_, AcpdError>((child, resolved_exec, pid, peer, events, stderr))
-    });
-
-    let (child, resolved_exec, pid, peer, mut events, stderr) = match spawn_res {
-        Ok(tuple) => tuple,
-        Err(err) => {
-            let not_found = matches!(err, AcpdError::NotFound(_));
-            return json_c_string(json!({
-                "ok": false,
-                "error": err.to_string(),
-                "notFound": not_found,
-            }));
-        }
-    };
-
-    let conn_id = handle.next_conn_id.fetch_add(1, Ordering::Relaxed);
-    let child_arc = Arc::new(AsyncMutex::new(Some(child)));
-    let pending_incoming = Arc::new(AsyncMutex::new(HashMap::<String, RequestResponder>::new()));
-
-    // Spawn stderr reader task.
-    if let Some(stderr_stream) = stderr {
-        let stderr_sink = Arc::clone(&sink);
-        handle.runtime.spawn(async move {
-            let mut reader = BufReader::new(stderr_stream);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let clean = line.trim_end_matches(&['\r', '\n'][..]);
-                        stderr_sink.emit(
-                            json!({
-                                "type": "stderr_line",
-                                "line": clean,
-                            })
-                            .to_string(),
-                        );
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-    }
-
-    // Spawn peer event forwarder + child exit watcher.
-    let ev_sink = Arc::clone(&sink);
-    let ev_pending = Arc::clone(&pending_incoming);
-    let ev_child = Arc::clone(&child_arc);
-    handle.runtime.spawn(async move {
-        while let Some(ev) = events.recv().await {
-            match ev {
-                PeerEvent::WireLog(wl) => {
-                    ev_sink.emit(
-                        json!({
-                            "type": "wire_log",
-                            "direction": wl.direction,
-                            "timestamp": wl.timestamp,
-                            "rawLine": wl.raw_line,
-                        })
-                        .to_string(),
-                    );
-                }
-                PeerEvent::Notification { method, params } => {
-                    ev_sink.emit(
-                        json!({
-                            "type": "notification",
-                            "method": method,
-                            "params": params,
-                        })
-                        .to_string(),
-                    );
-                }
-                PeerEvent::IncomingRequest(req) => {
-                    let id_key = serde_json::to_string(&req.id).unwrap_or_default();
-                    let id_val = serde_json::to_value(&req.id).unwrap_or(Value::Null);
-                    ev_pending.lock().await.insert(id_key, req.responder);
-                    ev_sink.emit(
-                        json!({
-                            "type": "incoming_request",
-                            "id": id_val,
-                            "method": req.method,
-                            "params": req.params,
-                        })
-                        .to_string(),
-                    );
-                }
-                PeerEvent::ProtocolError(msg) => {
-                    ev_sink.emit(
-                        json!({
-                            "type": "protocol_error",
-                            "message": msg,
-                        })
-                        .to_string(),
-                    );
-                }
-                PeerEvent::Closed => {
-                    ev_sink.emit(json!({ "type": "closed" }).to_string());
-                    break;
-                }
-            }
-        }
-
-        // Wait for process exit code after stdout closes.
-        let exit_code = {
-            let mut guard = ev_child.lock().await;
-            if let Some(child) = guard.as_mut() {
-                child.wait().await.unwrap_or(-1)
-            } else {
-                0
-            }
-        };
-        ev_sink.emit(
-            json!({
-                "type": "exited",
-                "exitCode": exit_code,
-            })
-            .to_string(),
-        );
-    });
-
-    let managed = Arc::new(ManagedConnection {
-        peer,
-        child: child_arc,
-        pending_incoming,
-        sink,
-    });
-    if let Ok(mut map) = handle.connections.lock() {
-        map.insert(conn_id, managed);
-    }
-
-    json_c_string(json!({
-        "ok": true,
-        "connId": conn_id,
-        "pid": pid,
-        "resolvedExecutable": resolved_exec,
-    }))
-}
-
-/// Sends an asynchronous JSON-RPC 2.0 request on `conn_id`. The correlated result/error is
-/// emitted as an event (`rpc_response`, `rpc_error`, or `rpc_transport_error`) carrying `callId`.
-///
-/// # Safety
-/// `handle` must be valid. `method` must be a valid UTF-8 C string; `params_json` may be null.
-#[no_mangle]
-pub unsafe extern "C" fn acpd_conn_rpc_request(
-    handle: *mut AcpdHandle,
-    conn_id: u64,
-    call_id: u64,
-    method: *const c_char,
-    params_json: *const c_char,
-) -> *mut c_char {
-    let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return json_c_string(json!({ "ok": false, "error": "handle was null" }));
-    };
-    let method = match unsafe { read_optional_c_str(method) } {
-        Ok(Some(m)) => m,
-        Ok(None) => return json_c_string(json!({ "ok": false, "error": "method was null" })),
-        Err(e) => return json_c_string(json!({ "ok": false, "error": e })),
-    };
-    let params: Option<Value> = match unsafe { read_optional_c_str(params_json) } {
-        Ok(Some(raw)) if !raw.trim().is_empty() => match serde_json::from_str(&raw) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                return json_c_string(
-                    json!({ "ok": false, "error": format!("invalid params_json: {e}") }),
-                )
-            }
-        },
-        Ok(_) => None,
-        Err(e) => return json_c_string(json!({ "ok": false, "error": e })),
-    };
-
-    let conn = handle
-        .connections
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&conn_id).cloned());
-    let Some(conn) = conn else {
-        return json_c_string(json!({ "ok": false, "error": format!("unknown connId {conn_id}") }));
-    };
-
-    let peer = conn.peer.clone();
-    let sink = Arc::clone(&conn.sink);
-    handle.runtime.spawn(async move {
-        match peer.send_request(&method, params).await {
-            Ok(result) => {
-                sink.emit(
-                    json!({
-                        "type": "rpc_response",
-                        "callId": call_id,
-                        "result": result,
-                    })
-                    .to_string(),
-                );
-            }
-            Err(AcpdError::Rpc {
-                code,
-                message,
-                data,
-                ..
-            }) => {
-                sink.emit(
-                    json!({
-                        "type": "rpc_error",
-                        "callId": call_id,
-                        "code": code,
-                        "message": message,
-                        "data": data,
-                    })
-                    .to_string(),
-                );
-            }
-            Err(err) => {
-                sink.emit(
-                    json!({
-                        "type": "rpc_transport_error",
-                        "callId": call_id,
-                        "message": err.to_string(),
-                    })
-                    .to_string(),
-                );
-            }
-        }
-    });
-
-    json_c_string(json!({ "ok": true }))
-}
-
-/// Sends a fire-and-forget JSON-RPC 2.0 notification (`session/cancel`, etc.) on `conn_id`.
-///
-/// # Safety
-/// `handle` must be valid. `method` must be a valid UTF-8 C string; `params_json` may be null.
-#[no_mangle]
-pub unsafe extern "C" fn acpd_conn_rpc_notify(
-    handle: *mut AcpdHandle,
-    conn_id: u64,
-    method: *const c_char,
-    params_json: *const c_char,
-) -> *mut c_char {
-    let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return json_c_string(json!({ "ok": false, "error": "handle was null" }));
-    };
-    let method = match unsafe { read_optional_c_str(method) } {
-        Ok(Some(m)) => m,
-        Ok(None) => return json_c_string(json!({ "ok": false, "error": "method was null" })),
-        Err(e) => return json_c_string(json!({ "ok": false, "error": e })),
-    };
-    let params: Option<Value> = match unsafe { read_optional_c_str(params_json) } {
-        Ok(Some(raw)) if !raw.trim().is_empty() => match serde_json::from_str(&raw) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                return json_c_string(
-                    json!({ "ok": false, "error": format!("invalid params_json: {e}") }),
-                )
-            }
-        },
-        Ok(_) => None,
-        Err(e) => return json_c_string(json!({ "ok": false, "error": e })),
-    };
-
-    let conn = handle
-        .connections
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&conn_id).cloned());
-    let Some(conn) = conn else {
-        return json_c_string(json!({ "ok": false, "error": format!("unknown connId {conn_id}") }));
-    };
-
-    let res = handle
-        .runtime
-        .block_on(conn.peer.send_notification(&method, params));
-    match res {
-        Ok(()) => json_c_string(json!({ "ok": true })),
-        Err(err) => json_c_string(json!({ "ok": false, "error": err.to_string() })),
-    }
-}
-
-/// Replies to an incoming agent JSON-RPC request (`session/request_permission`, `elicitation/create`,
-/// `_x.ai/ask_user_question`). Pass either `result_json` or `error_json`.
-///
-/// # Safety
-/// `handle` must be valid; non-null C string pointers must be valid UTF-8.
-#[no_mangle]
-pub unsafe extern "C" fn acpd_conn_respond_incoming(
-    handle: *mut AcpdHandle,
-    conn_id: u64,
-    rpc_id_json: *const c_char,
-    result_json: *const c_char,
-    error_json: *const c_char,
-) -> *mut c_char {
-    let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return json_c_string(json!({ "ok": false, "error": "handle was null" }));
-    };
-    let id_raw = match unsafe { read_optional_c_str(rpc_id_json) } {
-        Ok(Some(s)) => s,
-        Ok(None) => return json_c_string(json!({ "ok": false, "error": "rpc_id_json was null" })),
-        Err(e) => return json_c_string(json!({ "ok": false, "error": e })),
-    };
-    let rpc_id: JsonRpcId = match serde_json::from_str(&id_raw) {
-        Ok(id) => id,
-        Err(e) => {
-            return json_c_string(
-                json!({ "ok": false, "error": format!("invalid rpc_id_json: {e}") }),
-            )
-        }
-    };
-    let id_key = serde_json::to_string(&rpc_id).unwrap_or_default();
-
-    let result_val: Option<Value> = match unsafe { read_optional_c_str(result_json) } {
-        Ok(Some(raw)) if !raw.trim().is_empty() => match serde_json::from_str(&raw) {
-            Ok(v) => Some(v),
-            Err(e) => return json_c_string(json!({ "ok": false, "error": e.to_string() })),
-        },
-        Ok(_) => None,
-        Err(e) => return json_c_string(json!({ "ok": false, "error": e })),
-    };
-    let error_val: Option<JsonRpcError> = match unsafe { read_optional_c_str(error_json) } {
-        Ok(Some(raw)) if !raw.trim().is_empty() => match serde_json::from_str(&raw) {
-            Ok(v) => Some(v),
-            Err(e) => return json_c_string(json!({ "ok": false, "error": e.to_string() })),
-        },
-        Ok(_) => None,
-        Err(e) => return json_c_string(json!({ "ok": false, "error": e })),
-    };
-
-    let conn = handle
-        .connections
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&conn_id).cloned());
-    let Some(conn) = conn else {
-        return json_c_string(json!({ "ok": false, "error": format!("unknown connId {conn_id}") }));
-    };
-
-    let res = handle.runtime.block_on(async {
-        let responder = conn.pending_incoming.lock().await.remove(&id_key);
-        if let Some(resp) = responder {
-            if let Some(err) = error_val {
-                resp.reply_error(err).await
-            } else {
-                resp.reply_result(result_val.unwrap_or_else(|| json!({})))
-                    .await
-            }
-        } else {
-            conn.peer
-                .send_raw_response(rpc_id, result_val, error_val)
-                .await
-        }
-    });
-
-    match res {
-        Ok(()) => json_c_string(json!({ "ok": true })),
-        Err(err) => json_c_string(json!({ "ok": false, "error": err.to_string() })),
-    }
-}
-
-/// Polls the next queued connection event when no callback was registered on [`acpd_conn_spawn`].
-/// Returns null if no event arrives within `timeout_ms`. Caller frees non-null strings with
-/// [`acpd_free_string`].
-///
-/// # Safety
-/// `handle` must be null or a valid [`AcpdHandle`] pointer.
-#[no_mangle]
-pub unsafe extern "C" fn acpd_conn_poll_event(
-    handle: *mut AcpdHandle,
-    conn_id: u64,
-    timeout_ms: u32,
-) -> *mut c_char {
-    let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return std::ptr::null_mut();
-    };
-    let conn = handle
-        .connections
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&conn_id).cloned());
-    let Some(conn) = conn else {
-        return std::ptr::null_mut();
-    };
-    match conn.sink.poll(timeout_ms) {
-        Some(ev) => into_c_string(ev),
-        None => std::ptr::null_mut(),
-    }
-}
-
-/// Closes a spawned ACP connection, clears its callback, and kills its entire subprocess tree.
-///
-/// # Safety
-/// `handle` must be null or a valid [`AcpdHandle`] pointer.
-#[no_mangle]
-pub unsafe extern "C" fn acpd_conn_close(handle: *mut AcpdHandle, conn_id: u64) -> *mut c_char {
-    let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return json_c_string(json!({ "ok": false, "error": "handle was null" }));
-    };
-    let conn = handle
-        .connections
-        .lock()
-        .ok()
-        .and_then(|mut map| map.remove(&conn_id));
-    let Some(conn) = conn else {
-        return json_c_string(json!({ "ok": true, "alreadyClosed": true }));
-    };
-    conn.sink.clear_target();
-    handle.runtime.block_on(async move {
-        conn.peer.close().await;
-        let mut guard = conn.child.lock().await;
-        if let Some(mut child) = guard.take() {
-            child.kill_tree().await;
-        }
-    });
-    json_c_string(json!({ "ok": true }))
-}
-
-// ---------------------------------------------------------------------------
-// Surface 2: High-Level Node/Hub Protocol v1 Engine (`acpd_engine_*`)
+// Node/Hub Protocol v1 Engine (`acpd_engine_*`)
 // ---------------------------------------------------------------------------
 
 /// Installs or clears the zero-polling push callback for outgoing Hub Protocol v1 envelopes
