@@ -878,9 +878,12 @@ impl AcpdEngine {
         if req.create_folder_if_missing && !workspace_path.trim().is_empty() {
             let _ = std::fs::create_dir_all(&workspace_path);
         }
-        let title = req
+        let explicit_title = req
             .title
-            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let title = explicit_title
+            .clone()
             .unwrap_or_else(|| "New Session".to_string());
         let session_id = req
             .session_id
@@ -897,6 +900,9 @@ impl AcpdEngine {
             title,
             &now,
         );
+        if let Some(custom) = explicit_title.filter(|t| !crate::reducer::is_placeholder_title(t)) {
+            state.header.custom_title = Some(custom);
+        }
         if !req.config_options.is_empty() {
             state.config_options = req.config_options;
             state.refresh_header_config_fields();
@@ -4281,6 +4287,17 @@ mod tests {
                                             .await
                                             .unwrap();
                                     }
+                                    let info = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sid,
+                                            "update": {
+                                                "sessionUpdate": "session_info_update",
+                                                "title": format!("Auto Title from {provider_id}")
+                                            }
+                                        }
+                                    });
                                     let msg = json!({
                                         "jsonrpc": "2.0",
                                         "method": "session/update",
@@ -4301,7 +4318,7 @@ mod tests {
                                         "result": { "stopReason": "end_turn" }
                                     });
                                     server_write
-                                        .write_all(format!("{msg}\n{done}\n").as_bytes())
+                                        .write_all(format!("{info}\n{msg}\n{done}\n").as_bytes())
                                         .await
                                         .unwrap();
                                 }
@@ -4507,5 +4524,28 @@ launch:
         assert!(recorded[3].1.contains("Grok secret GAMMA-3"));
         assert!(recorded[3].1.contains("Reply from grok"));
         assert!(!recorded[3].1.contains("Codeword ALPHA-1"));
+
+        // Title set on Turn 1 by agy MUST NOT be clobbered by codex, grok, or returning agy!
+        engine
+            .handle_envelope(Envelope::new(
+                "sub-final",
+                "session.subscribe",
+                now_rfc3339(),
+                json!({ "sessionId": "relay-1" }),
+            ))
+            .await;
+        let final_snap = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = rx.recv().await.unwrap();
+                if ev.message_type == "session.snapshot"
+                    && ev.correlation_id.as_deref() == Some("sub-final")
+                {
+                    break ev;
+                }
+            }
+        })
+        .await
+        .expect("final snapshot");
+        assert_eq!(final_snap.payload["header"]["title"], "Auto Title from agy");
     }
 }

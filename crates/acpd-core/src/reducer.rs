@@ -314,7 +314,21 @@ impl SessionState {
             } => {
                 let mut ops = Vec::new();
                 if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    if self.header.custom_title.is_none() && self.header.title != t {
+                    let is_multi_provider = self.header.participating_agent_ids.len() > 1
+                        || self
+                            .entries
+                            .iter()
+                            .any(|e| matches!(e, TranscriptEntry::ProviderHandoff { .. }));
+                    let user_prompt_count = self
+                        .entries
+                        .iter()
+                        .filter(|e| matches!(e, TranscriptEntry::UserPrompt { .. }))
+                        .count();
+                    let can_accept_auto_title = self.header.custom_title.is_none()
+                        && !is_multi_provider
+                        && !is_polluted_handoff_title(t)
+                        && (is_placeholder_title(&self.header.title) || user_prompt_count <= 1);
+                    if can_accept_auto_title && self.header.title != t {
                         self.header.title = t.to_string();
                         ops.push(TranscriptDeltaOp::TitleUpdate {
                             title: t.to_string(),
@@ -861,6 +875,22 @@ fn apply_terminal_meta_to_content(
         output: output_delta.map(ToString::to_string),
         exit_code,
     });
+}
+
+pub(crate) fn is_placeholder_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "new session" | "new conversation" | "untitled" | "session"
+        )
+}
+
+fn is_polluted_handoff_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.contains("<polyglot_")
+        || lower.contains("previous conversation summary")
+        || lower.contains("updates since your last turn")
 }
 
 /// Returns the canonical entry ID for any [`TranscriptEntry`] variant.
