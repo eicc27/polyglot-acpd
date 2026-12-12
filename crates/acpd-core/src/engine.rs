@@ -256,6 +256,7 @@ struct ManagedSession {
     is_queue_paused: bool,
     queue_pause_reason: Option<String>,
     pending_handoff_context: Option<String>,
+    hydrated_fallback_summary: Option<String>,
     replaying_load: bool,
     subscribers: u32,
 }
@@ -284,6 +285,7 @@ impl ManagedSession {
             is_queue_paused: false,
             queue_pause_reason: None,
             pending_handoff_context: None,
+            hydrated_fallback_summary: None,
             replaying_load: false,
             subscribers: 0,
         }
@@ -968,7 +970,7 @@ impl AcpdEngine {
             req.bypass_permissions,
         );
         managed.provider_affinities = req.provider_affinities;
-        managed.pending_handoff_context = req.handoff_summary;
+        managed.hydrated_fallback_summary = req.handoff_summary;
         managed.queued_prompts = req
             .queued_prompts
             .into_iter()
@@ -1129,7 +1131,7 @@ impl AcpdEngine {
                     src.state.header.workspace_path.clone(),
                     src.state.header.project_id.clone(),
                     src.state.header.agent_id.clone(),
-                    build_handoff_summary(&src.state.entries),
+                    build_handoff_summary(&src.state.entries, false),
                     src.mcp_servers.clone(),
                     src.system_prompt.clone(),
                     src.env_overrides.clone(),
@@ -2822,7 +2824,7 @@ impl AcpdEngine {
                 }
             };
 
-            // 3. Build prompt blocks (prepending delta handoff preamble if Tier 3 fallback occurred).
+            // 3. Build prompt blocks (prepending cross-provider delta or full handoff preamble).
             let handoff_prefix = {
                 let mut map = self.inner.sessions.lock().await;
                 map.get_mut(&session_id)
@@ -2833,8 +2835,15 @@ impl AcpdEngine {
             } else {
                 item.blocks
             };
-            if let Some(prefix) = handoff_prefix {
-                prompt_blocks.insert(0, ContentBlock::Text { text: prefix });
+            if let Some(prefix) = handoff_prefix.filter(|p| !p.trim().is_empty()) {
+                if let Some(ContentBlock::Text { text }) = prompt_blocks
+                    .iter_mut()
+                    .find(|b| matches!(b, ContentBlock::Text { .. }))
+                {
+                    *text = format!("{prefix}\n\n{text}");
+                } else {
+                    prompt_blocks.insert(0, ContentBlock::Text { text: prefix });
+                }
             }
 
             let turn_start = Instant::now();
@@ -2904,7 +2913,8 @@ impl AcpdEngine {
         let (
             agent_id,
             workspace_path,
-            existing_entries_summary,
+            full_handoff_summary,
+            delta_handoff_summary,
             affinity,
             mcp_servers,
             system_prompt,
@@ -2920,24 +2930,38 @@ impl AcpdEngine {
                 }
             }
             sess.state.header.status = SessionStatus::Connecting;
-            // Exclude the current turn's just-appended UserPrompt when building a
-            // Tier-3 fallback handoff summary so Turn 1 never echoes itself as history.
+            // Exclude the current turn's just-appended UserPrompt when building
+            // full or delta handoff summaries so the active prompt never echoes itself.
             let prior_entries = match sess.state.entries.last() {
                 Some(TranscriptEntry::UserPrompt { .. }) => {
                     &sess.state.entries[..sess.state.entries.len().saturating_sub(1)]
                 }
                 _ => &sess.state.entries[..],
             };
-            let summary = sess
-                .pending_handoff_context
-                .clone()
-                .or_else(|| build_handoff_summary(prior_entries));
             let agent_id = sess.state.header.agent_id.clone();
             let aff = sess.provider_affinities.get(&agent_id).cloned();
+            let full_summary = build_handoff_summary(prior_entries, false).or_else(|| {
+                sess.hydrated_fallback_summary.clone().map(|raw| {
+                    if raw.contains("<polyglot_handoff_context>") {
+                        raw
+                    } else {
+                        format!("<polyglot_handoff_context>\n{raw}\n</polyglot_handoff_context>")
+                    }
+                })
+            });
+            let delta_summary = aff.as_ref().and_then(|record| {
+                let synced = record.synced_entry_count as usize;
+                if synced < prior_entries.len() {
+                    build_handoff_summary(&prior_entries[synced..], true)
+                } else {
+                    None
+                }
+            });
             (
                 agent_id,
                 sess.state.header.workspace_path.clone(),
-                summary,
+                full_summary,
+                delta_summary,
                 aff,
                 sess.mcp_servers.clone(),
                 sess.system_prompt.clone(),
@@ -2996,7 +3020,7 @@ impl AcpdEngine {
         };
 
         // 3-Tier Resume Ladder.
-        let mut handoff_needed = false;
+        let mut used_native_resume = false;
         let session_result = 'resume: {
             if let Some(aff) = &affinity {
                 // Tier 1: session/resume
@@ -3009,6 +3033,7 @@ impl AcpdEngine {
                         )
                         .await
                     {
+                        used_native_resume = true;
                         break 'resume res;
                     }
                 }
@@ -3034,14 +3059,12 @@ impl AcpdEngine {
                         }
                     }
                     if let Ok(res) = load_res {
+                        used_native_resume = true;
                         break 'resume res;
                     }
                 }
             }
-            // Tier 3: fresh session/new + delta handoff if prior entries exist
-            if existing_entries_summary.is_some() {
-                handoff_needed = true;
-            }
+            // Tier 3: fresh session/new + full handoff if prior entries exist
             client
                 .new_session(
                     &workspace_path,
@@ -3075,9 +3098,17 @@ impl AcpdEngine {
                     ops.push(sess.affinities_replace_op());
                 }
                 self.push_ops_and_maybe_flush(sess, ops);
-                if handoff_needed {
-                    sess.pending_handoff_context = existing_entries_summary;
+                if sess.pending_handoff_context.is_none() {
+                    if used_native_resume {
+                        // Returning provider natively resumed its own ACP session: inject ONLY
+                        // the delta turns added by other providers since its last synced turn.
+                        sess.pending_handoff_context = delta_handoff_summary;
+                    } else {
+                        // Fresh session/new (first visit or Tier-3 fallback): inject full history.
+                        sess.pending_handoff_context = full_handoff_summary;
+                    }
                 }
+                sess.hydrated_fallback_summary = None;
                 sess.live = Some(LiveAgentHandle {
                     client: client.clone(),
                     init_result,
@@ -3587,23 +3618,128 @@ fn probe_agents(manifests: &[ProviderManifest]) -> Vec<AgentDescriptor> {
         .collect()
 }
 
-fn build_handoff_summary(entries: &[TranscriptEntry]) -> Option<String> {
+fn build_handoff_summary(entries: &[TranscriptEntry], is_delta: bool) -> Option<String> {
     if entries.is_empty() {
         return None;
     }
-    let mut lines = vec!["[Polyglot Session Handoff Context]".to_string()];
-    for entry in entries.iter().rev().take(8).rev() {
+
+    // Collect dialogue turns separately so verbose tool calls / thoughts / handoff
+    // dividers never evict actual User/Assistant conversation history.
+    let mut dialogue: Vec<String> = Vec::new();
+    let mut touched_files: Vec<String> = Vec::new();
+
+    for entry in entries {
         match entry {
             TranscriptEntry::UserPrompt { text, .. } => {
-                lines.push(format!("User: {}", truncate_chars(text, 240)));
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    dialogue.push(format!("- User: {}", truncate_chars(trimmed, 800)));
+                }
             }
-            TranscriptEntry::AssistantMessage { text, .. } => {
-                lines.push(format!("Assistant: {}", truncate_chars(text, 320)));
+            TranscriptEntry::AssistantMessage {
+                text,
+                agent_id,
+                model_label,
+                ..
+            } => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let speaker = match (
+                        agent_id.as_deref().filter(|s| !s.trim().is_empty()),
+                        model_label.as_deref().filter(|s| !s.trim().is_empty()),
+                    ) {
+                        (Some(aid), Some(ml)) => format!("Assistant ({aid} / {ml})"),
+                        (Some(aid), None) => format!("Assistant ({aid})"),
+                        (None, Some(ml)) => format!("Assistant ({ml})"),
+                        (None, None) => "Assistant".to_string(),
+                    };
+                    dialogue.push(format!("- {speaker}: {}", truncate_chars(trimmed, 1200)));
+                }
+            }
+            TranscriptEntry::LocalShell {
+                command,
+                stdout,
+                stderr,
+                exit_code,
+                shared_with_agent,
+                ..
+            } if *shared_with_agent => {
+                let mut snippet = format!("- Local Shell (`{}`", truncate_chars(command, 160));
+                if let Some(code) = exit_code {
+                    snippet.push_str(&format!(", exit {code}"));
+                }
+                snippet.push(')');
+                let out = if !stdout.trim().is_empty() {
+                    stdout.trim()
+                } else {
+                    stderr.trim()
+                };
+                if !out.is_empty() {
+                    snippet.push_str(&format!(": {}", truncate_chars(out, 240)));
+                }
+                dialogue.push(snippet);
+            }
+            TranscriptEntry::ToolCall {
+                locations, content, ..
+            } => {
+                for loc in locations {
+                    if !loc.path.trim().is_empty()
+                        && !touched_files.iter().any(|p| p == &loc.path)
+                        && touched_files.len() < 12
+                    {
+                        touched_files.push(loc.path.clone());
+                    }
+                }
+                for item in content {
+                    if let crate::acp::ToolCallContent::Diff { path, .. } = item {
+                        if !path.trim().is_empty()
+                            && !touched_files.iter().any(|p| p == path)
+                            && touched_files.len() < 12
+                        {
+                            touched_files.push(path.clone());
+                        }
+                    }
+                }
             }
             _ => {}
         }
     }
-    Some(lines.join("\n"))
+
+    if dialogue.is_empty() && touched_files.is_empty() {
+        return None;
+    }
+
+    let kept_dialogue = if dialogue.len() > 20 {
+        &dialogue[dialogue.len() - 20..]
+    } else {
+        &dialogue[..]
+    };
+
+    let mut sections = Vec::new();
+    sections.push("<polyglot_handoff_context>".to_string());
+    if is_delta {
+        sections.push("## Updates Since Your Last Turn (via Other Provider)".to_string());
+        sections.push(
+            "While you were paused in this same conversation thread, the user switched to other AI provider(s) and had the following turns. Treat them as part of this shared conversation:"
+                .to_string(),
+        );
+    } else {
+        sections.push("## Previous Conversation Summary".to_string());
+        sections.push(
+            "The user continued this same conversation thread from another AI provider/session. Treat the prior turns below as shared conversation context:"
+                .to_string(),
+        );
+    }
+    sections.extend(kept_dialogue.iter().cloned());
+    if !touched_files.is_empty() {
+        sections.push(String::new());
+        sections.push("## Files Referenced / Modified".to_string());
+        for path in &touched_files {
+            sections.push(format!("- {path}"));
+        }
+    }
+    sections.push("</polyglot_handoff_context>".to_string());
+    Some(sections.join("\n"))
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -4010,5 +4146,366 @@ mod tests {
             assert_eq!(reply.message_type, "error");
             assert_eq!(reply.payload["code"], "unsupported_in_headless_acpd");
         }
+    }
+
+    #[tokio::test]
+    async fn cross_provider_relay_propagates_full_and_delta_handoff_across_round_trips() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct RecordingRelayFactory {
+            prompts: Arc<Mutex<Vec<(String, String)>>>,
+            resumed_ids: Arc<Mutex<Vec<(String, String)>>>,
+            seq: Arc<AtomicUsize>,
+        }
+
+        impl AgentTransportFactory for RecordingRelayFactory {
+            fn connect<'a>(
+                &'a self,
+                manifest: &'a ProviderManifest,
+                _cwd: &'a str,
+                _env_overrides: &'a BTreeMap<String, String>,
+            ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+                let provider_id = manifest.id.clone();
+                let prompts = Arc::clone(&self.prompts);
+                let resumed_ids = Arc::clone(&self.resumed_ids);
+                let seq = Arc::clone(&self.seq);
+                Box::pin(async move {
+                    let (client_read, mut server_write) = tokio::io::duplex(65536);
+                    let (server_read, client_write) = tokio::io::duplex(65536);
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(server_read);
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            let frame: JsonRpcFrame = match serde_json::from_str(line.trim()) {
+                                Ok(f) => f,
+                                Err(_) => {
+                                    line.clear();
+                                    continue;
+                                }
+                            };
+                            line.clear();
+                            match frame.method.as_deref() {
+                                Some("initialize") => {
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": frame.id,
+                                        "result": {
+                                            "protocolVersion": 1,
+                                            "agentInfo": { "name": provider_id, "version": "1.0" },
+                                            "agentCapabilities": {
+                                                "sessionCapabilities": { "resume": {} }
+                                            }
+                                        }
+                                    });
+                                    server_write
+                                        .write_all(format!("{resp}\n").as_bytes())
+                                        .await
+                                        .unwrap();
+                                }
+                                Some("session/new") => {
+                                    let n = seq.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                                    let sid = format!("acp-{provider_id}-{n}");
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": frame.id,
+                                        "result": { "sessionId": sid }
+                                    });
+                                    server_write
+                                        .write_all(format!("{resp}\n").as_bytes())
+                                        .await
+                                        .unwrap();
+                                }
+                                Some("session/resume") => {
+                                    let sid = frame
+                                        .params
+                                        .as_ref()
+                                        .and_then(|p| p.get("sessionId"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("resumed")
+                                        .to_string();
+                                    resumed_ids
+                                        .lock()
+                                        .await
+                                        .push((provider_id.clone(), sid.clone()));
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": frame.id,
+                                        "result": { "sessionId": sid }
+                                    });
+                                    server_write
+                                        .write_all(format!("{resp}\n").as_bytes())
+                                        .await
+                                        .unwrap();
+                                }
+                                Some("session/prompt") => {
+                                    let text = frame
+                                        .params
+                                        .as_ref()
+                                        .and_then(|p| p.get("prompt"))
+                                        .and_then(Value::as_array)
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter_map(|b| {
+                                                    b.get("text").and_then(Value::as_str)
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join("\n")
+                                        })
+                                        .unwrap_or_default();
+                                    prompts.lock().await.push((provider_id.clone(), text));
+                                    let sid = frame
+                                        .params
+                                        .as_ref()
+                                        .and_then(|p| p.get("sessionId"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("s")
+                                        .to_string();
+                                    // Emit 10 verbose tool calls + 1 assistant message to verify
+                                    // tool calls never evict dialogue turns from handoff summaries.
+                                    for i in 0..10 {
+                                        let tc = json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": sid,
+                                                "update": {
+                                                    "sessionUpdate": "tool_call",
+                                                    "toolCallId": format!("tc-{provider_id}-{i}"),
+                                                    "title": format!("Step {i}"),
+                                                    "status": "completed"
+                                                }
+                                            }
+                                        });
+                                        server_write
+                                            .write_all(format!("{tc}\n").as_bytes())
+                                            .await
+                                            .unwrap();
+                                    }
+                                    let msg = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sid,
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": {
+                                                    "type": "text",
+                                                    "text": format!("Reply from {provider_id}")
+                                                }
+                                            }
+                                        }
+                                    });
+                                    let done = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": frame.id,
+                                        "result": { "stopReason": "end_turn" }
+                                    });
+                                    server_write
+                                        .write_all(format!("{msg}\n{done}\n").as_bytes())
+                                        .await
+                                        .unwrap();
+                                }
+                                _ => {}
+                            }
+                            server_write.flush().await.unwrap();
+                        }
+                    });
+                    let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                    Ok(ConnectedTransport {
+                        peer,
+                        events,
+                        child: None,
+                        stderr: None,
+                    })
+                })
+            }
+        }
+
+        let make_manifest = |id: &str, name: &str| {
+            load_provider_manifest_str(
+                &format!(
+                    r#"
+schema_version: 1
+id: {id}
+name: {name}
+provider_kind: {id}
+launch:
+  command: {id}
+  args: ["acp"]
+"#
+                ),
+                id,
+            )
+            .unwrap()
+        };
+
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let resumed_ids = Arc::new(Mutex::new(Vec::new()));
+        let factory = Arc::new(RecordingRelayFactory {
+            prompts: Arc::clone(&prompts),
+            resumed_ids: Arc::clone(&resumed_ids),
+            seq: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let engine = AcpdEngine::with_transport_factory(
+            EngineConfig {
+                node_id: "relay-node".into(),
+                node_name: "Relay Test".into(),
+                node_kind: NodeKind::Desktop,
+                providers_dir: None,
+                manifests: vec![
+                    load_provider_manifest_str(
+                        r#"
+schema_version: 1
+id: agy
+name: Antigravity
+provider_kind: antigravity
+launch:
+  command: agy
+  args: ["acp"]
+"#,
+                        "agy",
+                    )
+                    .unwrap(),
+                    make_manifest("codex", "Codex"),
+                    make_manifest("grok", "Grok"),
+                ],
+                coalesce_window_ms: 8,
+            },
+            factory,
+        )
+        .await
+        .expect("engine");
+        let mut rx = engine.subscribe_events();
+
+        async fn wait_turn_done(rx: &mut broadcast::Receiver<Envelope>, sid: &str) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Ok(ev) = rx.recv().await {
+                    if ev.message_type == "session.delta"
+                        && ev.payload["sessionId"] == sid
+                        && ev.payload["ops"].as_array().is_some_and(|ops| {
+                            ops.iter()
+                                .any(|o| o["op"] == "status_update" && o["activityState"] == "done")
+                        })
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("turn done");
+        }
+
+        engine
+            .handle_envelope(Envelope::new(
+                "c1",
+                "session.create",
+                now_rfc3339(),
+                json!({ "sessionId": "relay-1", "agentId": "agy", "workspacePath": "/repo" }),
+            ))
+            .await;
+
+        // Turn 1: agy
+        engine
+            .handle_envelope(Envelope::new(
+                "p1",
+                "prompt.send",
+                now_rfc3339(),
+                json!({ "sessionId": "relay-1", "prompt": "Codeword ALPHA-1" }),
+            ))
+            .await;
+        wait_turn_done(&mut rx, "relay-1").await;
+
+        // Switch agy -> codex (first visit: full handoff must include agy's turn)
+        engine
+            .handle_envelope(Envelope::new(
+                "sw1",
+                "session.switch_provider",
+                now_rfc3339(),
+                json!({ "sessionId": "relay-1", "targetAgentId": "codex", "targetAgentName": "Codex" }),
+            ))
+            .await;
+        engine
+            .handle_envelope(Envelope::new(
+                "p2",
+                "prompt.send",
+                now_rfc3339(),
+                json!({ "sessionId": "relay-1", "prompt": "Codex secret BETA-2" }),
+            ))
+            .await;
+        wait_turn_done(&mut rx, "relay-1").await;
+
+        // Switch codex -> grok (first visit: full handoff must include both agy and codex)
+        engine
+            .handle_envelope(Envelope::new(
+                "sw2",
+                "session.switch_provider",
+                now_rfc3339(),
+                json!({ "sessionId": "relay-1", "targetAgentId": "grok", "targetAgentName": "Grok" }),
+            ))
+            .await;
+        engine
+            .handle_envelope(Envelope::new(
+                "p3",
+                "prompt.send",
+                now_rfc3339(),
+                json!({ "sessionId": "relay-1", "prompt": "Grok secret GAMMA-3" }),
+            ))
+            .await;
+        wait_turn_done(&mut rx, "relay-1").await;
+
+        // Switch grok -> agy (return visit: native session/resume + DELTA handoff of codex & grok!)
+        engine
+            .handle_envelope(Envelope::new(
+                "sw3",
+                "session.switch_provider",
+                now_rfc3339(),
+                json!({ "sessionId": "relay-1", "targetAgentId": "agy", "targetAgentName": "Antigravity" }),
+            ))
+            .await;
+        engine
+            .handle_envelope(Envelope::new(
+                "p4",
+                "prompt.send",
+                now_rfc3339(),
+                json!({ "sessionId": "relay-1", "prompt": "What did Codex and Grok say?" }),
+            ))
+            .await;
+        wait_turn_done(&mut rx, "relay-1").await;
+
+        let recorded = prompts.lock().await.clone();
+        assert_eq!(recorded.len(), 4);
+
+        // Turn 1 (agy): clean prompt, no handoff wrapper
+        assert_eq!(recorded[0].0, "agy");
+        assert!(!recorded[0].1.contains("<polyglot_handoff_context>"));
+
+        // Turn 2 (codex): full handoff with ALPHA-1 and Reply from agy
+        assert_eq!(recorded[1].0, "codex");
+        assert!(recorded[1].1.contains("## Previous Conversation Summary"));
+        assert!(recorded[1].1.contains("Codeword ALPHA-1"));
+        assert!(recorded[1].1.contains("Reply from agy"));
+
+        // Turn 3 (grok): full handoff with both ALPHA-1 and BETA-2
+        assert_eq!(recorded[2].0, "grok");
+        assert!(recorded[2].1.contains("## Previous Conversation Summary"));
+        assert!(recorded[2].1.contains("Codeword ALPHA-1"));
+        assert!(recorded[2].1.contains("Codex secret BETA-2"));
+        assert!(recorded[2].1.contains("Reply from codex"));
+
+        // Turn 4 (agy return): resumed native agy session AND got DELTA-ONLY handoff
+        // containing codex & grok turns WITHOUT duplicating ALPHA-1!
+        let resumed = resumed_ids.lock().await.clone();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0], ("agy".to_string(), "acp-agy-1".to_string()));
+        assert_eq!(recorded[3].0, "agy");
+        assert!(recorded[3]
+            .1
+            .contains("## Updates Since Your Last Turn (via Other Provider)"));
+        assert!(recorded[3].1.contains("Codex secret BETA-2"));
+        assert!(recorded[3].1.contains("Reply from codex"));
+        assert!(recorded[3].1.contains("Grok secret GAMMA-3"));
+        assert!(recorded[3].1.contains("Reply from grok"));
+        assert!(!recorded[3].1.contains("Codeword ALPHA-1"));
     }
 }
